@@ -462,10 +462,11 @@ class TextLayerPdfProcessor(BasePdfProcessor):
             doc.close()
 
         # Собираем общий текст
-        full_text = "\n\n".join([b["text"] for b in all_blocks])
+        full_text = "\n".join([b["text"] for b in all_blocks])
+        filtered_text = re.sub(r'(?<!\.)\n', '/', full_text)
         
         return {
-            'text': full_text,
+            'text': filtered_text,
             'original_width': orig_w,
             'original_height': orig_h,
             'blocks': all_blocks,
