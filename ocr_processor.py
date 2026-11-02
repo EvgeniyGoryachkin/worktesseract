@@ -41,7 +41,7 @@ class OCRProcessor:
         "подп.",
     )
 
-    def __init__(self, dpi=300, lang="rus", psm=6, char_whitelist="", min_area_ratio=0.0005, width_tolerance=0.3,
+    def __init__(self, dpi=300, lang="rus", psm=6, char_whitelist="", min_area_ratio=0.0006, width_tolerance=0.3,
                  save_images=False, save_dir=None, use_advanced=True,
                  kernel_width=40, kernel_height=60, dilation_iterations=2,
                  debug=False, production_mode=True, frac_height_ratio=2.0, word_merge_kernel_width=15,
@@ -626,7 +626,8 @@ class OCRProcessor:
         img_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         binary = self.preprocess_image(img_rgb)
 
-        data = pytesseract.image_to_data(img_rgb, lang=self.lang, output_type=Output.DICT, config='--psm 11')
+        #TODO(DELAGREEN): Короче тут так получилось что вроде как эффективнее всего работает --psm 4
+        data = pytesseract.image_to_data(img_rgb, lang=self.lang, output_type=Output.DICT, config='--psm 4')
 
         mask = np.zeros_like(binary)
         for i in range(len(data["level"])):
@@ -654,6 +655,10 @@ class OCRProcessor:
             
             if area < min_area:
                 continue
+            # TODO:(DELAGREEN) 
+            #Условие и код выше нужно переработать, 
+            # некоторые блоки распознаются только под --psm 11 
+            # некоторые только под --psm 6 
 
             # --- УБИЙЦА ГИГАНТСКИХ БЛОКОВ ---
             # Если блок занимает больше n% ширины или высоты листа, это чертеж.
@@ -1105,8 +1110,9 @@ class OCRProcessor:
             if not text_blocks:
                 continue
 
-            text_blocks = self._merge_adjacent_boxes(text_blocks)
-            text_blocks = self._suppress_overlapping_boxes(text_blocks)
+            #TODO(DELAGREEN): Нужно разобраться нужны ли нам вообще эти функции
+            #text_blocks = self._merge_adjacent_boxes(text_blocks)
+            #text_blocks = self._suppress_overlapping_boxes(text_blocks)
 
             main_blocks = self.filter_noise_blocks(
                 image, text_blocks,
