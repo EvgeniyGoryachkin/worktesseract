@@ -8,6 +8,7 @@ from pytesseract import Output
 from pdf2image import convert_from_bytes
 from logger import logger
 import re
+from collections import Counter
 os.environ["QT_QPA_PLATFORM"] = "xcb"
 
 # === ДОБАВЛЕНО 1: whitelist с пробелом и сборка пунктов ===================
@@ -498,13 +499,28 @@ class OCRProcessor:
         return text
 
     def _is_stamp_roi(self, roi):
-        """Быстрая проверка: если в блоке есть текст подписи — выкидываем его."""
+        """Проверка: блок целиком — это штамп/подпись?
+
+        Раньше блок отбрасывался, если в нём встретилось хотя бы одно
+        «штамповое» слово. Из-за этого терялись блоки, которые захватывают
+        и требования, и основную надпись. Теперь блок считается штампом,
+        только если таких строк большинство — отдельные служебные строки
+        отсеиваются позже, в _filter_garbage_lines.
+        """
         try:
-            # Берем только 1 строку для скорости
-            text = pytesseract.image_to_string(roi, lang=self.lang, config='--psm 6').lower()
-            return self._is_stamp_block(text)
+            text = pytesseract.image_to_string(roi, lang=self.lang, config='--psm 6')
         except Exception:
             return False
+        lines = [l.strip() for l in text.splitlines() if l.strip()]
+        if not lines:
+            return False
+        stamp_lines = sum(1 for line in lines if self._is_stamp_block(line))
+        if not stamp_lines:
+            return False
+        # Короткий блок (основная надпись, ЭЦП) — это штамп целиком.
+        # Большой блок, где штамповых строк мало, оставляем: требования
+        # внутри него нужны, а служебные строки отсеются построчно.
+        return len(lines) <= 3 or stamp_lines >= max(2, int(len(lines) * 0.6))
 
     def detect_text_blocks(self, image):
         img_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
@@ -530,6 +546,16 @@ class OCRProcessor:
             x, y, w, h = cv2.boundingRect(contour)
             if area < min_area:
                 logger.debug(f"  Блок #{idx} ({w}x{h}) отброшен: площадь {area:.0f} < {min_area:.0f}")
+                continue
+            # Рамка/полоса по краю листа: OCR такого блока даёт дубли текста
+            # (он «накрывает» соседние блоки и повторяет их содержимое обрезками).
+            # Отбрасываем только вытянутые полосы — обычный блок текста,
+            # занимающий почти весь лист, трогать нельзя.
+            img_h, img_w = image.shape[:2]
+            spans_page = w > img_w * 0.9 or h > img_h * 0.9
+            if spans_page and min(w, h) < 0.5 * min(img_w, img_h):
+                if self.debug:
+                    print(f"  Блок #{idx} ({w}x{h}) отброшен как рамка/полоса листа")
                 continue
             roi = image[y:y+h, x:x+w]
             if self.use_advanced and self.is_likely_drawing(roi, block_info=f"#{idx} ({w}x{h})"):
@@ -725,6 +751,79 @@ class OCRProcessor:
         if self.debug:
             print(f"    [ocr] psm={psm} wl={'+' in wl and 'ЕСТЬ +' or 'без +'}")
         return pytesseract.image_to_string(img, lang=self.lang, config=cfg).strip()
+    # ===== УСТОЙЧИВОЕ РАСПОЗНАВАНИЕ СТРОКИ =================================
+    # Tesseract чувствителен к предобработке: на одном и том же фрагменте
+    # разные бинаризации дают разные ошибки в цифрах («3...5-Пр3» против
+    # «4...5-Пр5»). Поэтому строка распознаётся в трёх вариантах, а итог
+    # собирается голосованием по токенам.
+    # ======================================================================
+    @staticmethod
+    def _vote_texts(texts):
+        """Выбирает итоговый вариант распознавания по голосам вариантов.
+
+        Если во всех вариантах одинаковое число токенов — берётся
+        по-токенное большинство (гасит случайные ошибки в цифрах),
+        иначе выбирается вариант с максимумом «осмысленных» символов.
+        """
+        token_lists = [t.split() for t in texts]
+        if len({len(t) for t in token_lists}) == 1 and token_lists[0]:
+            result = []
+            for i in range(len(token_lists[0])):
+                counter = Counter(t[i] for t in token_lists)
+                best = max(counter.values())
+                for tokens in token_lists:
+                    if counter[tokens[i]] == best:
+                        result.append(tokens[i])
+                        break
+            return " ".join(result)
+
+        def score(text):
+            value = 2 * len(re.findall(r"[А-Яа-яЁё]{3,}", text))
+            value += len(re.findall(r"\d", text))
+            value -= 4 * len(re.findall(r"[|\[\]{}<>\\^~=_!]", text))
+            return value
+
+        return max(texts, key=score)
+
+    def _ocr_region_voted(self, block_image, y0, y1, x0, x1):
+        """OCR области: три варианта предобработки + голосование."""
+        h, w = block_image.shape[:2]
+        pad = 4
+        roi = block_image[max(0, y0 - pad):min(h, y1 + pad), max(0, x0 - pad):min(w, x1 + pad)]
+        if roi.size == 0 or roi.shape[0] < 8 or roi.shape[1] < 8:
+            return ""
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        adap1 = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                      cv2.THRESH_BINARY, 31, 10)
+        adap2 = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                      cv2.THRESH_BINARY, 51, 20)
+        prepared = [
+            cv2.resize(otsu, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC),
+            cv2.resize(adap1, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_LANCZOS4),
+            cv2.resize(adap2, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_LANCZOS4),
+        ]
+        texts = [t for t in (self._ocr(img, psm=7) for img in prepared) if t]
+        if not texts:
+            return ""
+        if len(texts) == 1:
+            return texts[0]
+        return self._vote_texts(texts)
+
+    @staticmethod
+    def _text_quality(text):
+        """Оценка «осмысленности» распознанного текста.
+
+        Используется, чтобы выбрать лучший результат из нескольких стратегий:
+        больше слов и цифр — лучше, «мусорные» символы (|, ==, <> и т.п.) — хуже.
+        """
+        if not text:
+            return -1000
+        words = len(re.findall(r"[А-Яа-яЁёA-Za-z]{3,}", text))
+        digits = len(re.findall(r"\d", text))
+        junk = len(re.findall(r"[|\[\]{}<>\\^~=!$]", text))
+        return 2 * words + digits - 6 * junk
+
     def _extract_with_complex_layout(self, block_image):
         """Находит линию дроби и режет блок на зоны, не захватывая лишний чертеж."""
         gray = cv2.cvtColor(block_image, cv2.COLOR_BGR2GRAY)
@@ -742,25 +841,26 @@ class OCRProcessor:
         h, w = block_image.shape[:2]
         # !!! ГЛАВНЫЙ ФИКС С ОБРЕЗКОЙ !!!
         # Берем полосу высотой +-40 пикселей от линии, чтобы не захватить чертеж сверху
-        left_part = block_image[max(0, ly - 40):min(h, ly + 40), 0:lx]
-        num_part = block_image[max(0, ly - 60):ly - 2, lx:]
-        den_part = block_image[ly + lh + 1:min(h, ly + lh + 60), lx:]
+        left_y0, left_y1 = max(0, ly - 40), min(h, ly + 40)
+        num_y0, num_y1 = max(0, ly - 60), max(0, ly - 2)
+        den_y0, den_y1 = min(h, ly + lh + 1), min(h, ly + lh + 60)
         # Нижняя часть начинается сразу под знаменателем
         bottom_start = min(h, ly + lh + 60)
+
+        # Числитель/знаменатель/подпись распознаём в трёх вариантах с
+        # голосованием: на этом материале Tesseract иначе путает 3/5 и I/1.
+        left_txt = self._ocr_region_voted(block_image, left_y0, left_y1, 0, lx)
+        num_txt = self._ocr_region_voted(block_image, num_y0, num_y1, lx, w)
+        den_txt = self._ocr_region_voted(block_image, den_y0, den_y1, lx, w)
         bottom_part = block_image[bottom_start:h, 0:]
-
-        def ocr(roi, psm=6):
-            if roi.size == 0:
-                return ""
-            gray_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-            upscaled = cv2.resize(gray_roi, None, fx=2.5, fy=2.5,
-                                  interpolation=cv2.INTER_CUBIC)
-            return self._ocr(upscaled, psm)
-
-        left_txt = ocr(left_part, psm=7)
-        num_txt = ocr(num_part, psm=7)
-        den_txt = ocr(den_part, psm=7)
-        bottom_txt = ocr(bottom_part, psm=6)
+        bottom_txt = ""
+        if bottom_part.size:
+            gray_bottom = cv2.cvtColor(bottom_part, cv2.COLOR_BGR2GRAY)
+            _, thresh_bottom = cv2.threshold(gray_bottom, 0, 255,
+                                             cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            bottom_up = cv2.resize(thresh_bottom, None, fx=2.5, fy=2.5,
+                                   interpolation=cv2.INTER_CUBIC)
+            bottom_txt = self._ocr(bottom_up, psm=6)
         if not left_txt or not num_txt or not den_txt:
             return None
         num_txt = re.sub(r'\s+', ' ', num_txt)
@@ -768,6 +868,16 @@ class OCRProcessor:
         first_line = f"{left_txt} {num_txt}/{den_txt}"
         result = f"{first_line}\n{bottom_txt}" if bottom_txt else first_line
         return result
+
+    def _ocr_block_plain(self, block_image):
+        """Обычное распознавание блока целиком (psm 4)."""
+        gray = cv2.cvtColor(block_image, cv2.COLOR_BGR2GRAY)
+        _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        upscaled = cv2.resize(thresh, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
+        config = r'--psm 4 -c preserve_interword_spaces=1'
+        if self.char_whitelist:
+            config += f' -c tessedit_char_whitelist="{self.char_whitelist}"'
+        return pytesseract.image_to_string(upscaled, lang=self.lang, config=config).strip()
 
     def extract_text_from_block(self, image, block_bbox, debug_words=False, **kwargs):
         x, y, w, h = block_bbox
@@ -783,21 +893,20 @@ class OCRProcessor:
             debug_path = os.path.join(self.save_dir, f"words_{x}_{y}.png")
             cv2.imwrite(debug_path, block_image)
 
-        # 1. ПЫТАЕМСЯ РАЗРЕЗАТЬ ПО ЛИНИИ (для дробей — сохранено из оригинала)
-        custom_result = self._extract_with_complex_layout(block_image)
-        if custom_result:
-            return custom_result, False, []
-
-        # 2. ОБЫЧНОЕ РАСПОЗНАВАНИЕ (если линии нет)
-        gray = cv2.cvtColor(block_image, cv2.COLOR_BGR2GRAY)
-        _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        block_image = cv2.resize(thresh, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
-        config = r'--psm 4 -c preserve_interword_spaces=1'
-        # === ДОБАВЛЕНО 3: whitelist с пробелом по умолчанию ===
-        if self.char_whitelist:
-            config += f' -c tessedit_char_whitelist="{self.char_whitelist}"'
-        main_text = pytesseract.image_to_string(block_image, lang=self.lang, config=config).strip()
-        return main_text, False, []
+        # Две стратегии распознавания блока:
+        #  1) разрез по найденной линии — выручает, когда длинная строка
+        #     записана подписью слева и значением справа (и когда линия
+        #     рамки проходит через текст);
+        #  2) обычное распознавание блока целиком.
+        # Берём результат, который «осмысленнее» (больше слов и цифр,
+        # меньше мусорных символов) — так линии не теряются.
+        by_layout = self._extract_with_complex_layout(block_image)
+        plain = self._ocr_block_plain(block_image)
+        if by_layout and self._text_quality(by_layout) > self._text_quality(plain):
+            if self.debug:
+                print("    [block] выбран разбор по линии")
+            return by_layout, False, []
+        return plain, False, []
 
     # === ДОБАВЛЕНО 4: строки не склеиваются в абзацы ======================
     def clean_text(self, text):
@@ -822,9 +931,17 @@ class OCRProcessor:
         out = []
         for t in lines:
             t = t.replace('—', '-').replace('–', '-')
+            # OCR иногда приклеивает к номеру пункта лишнюю строчную букву
+            # («5о Необработанные…») — убираем её, номер восстановит assemble_items
+            t = re.sub(r'^([\dОOЗз$SбБВЧ+]{1,2})[.)]?\s*[оаиеыуяюь]{1,2}\s+(?=[А-ЯЁ*])', r'\1 ', t)
             t = re.sub(r'\s+([,.;:)])', r'\1', t)
             t = re.sub(r'\(\s+', '(', t)
             t = re.sub(r'(?<=\d)(и|в|по|на|из|с|мм|м)(?=[\s.,;:]|$)', r' \1', t)
+            # вертикальные черты — остатки линий рамки/таблицы, смысла в тексте не несут
+            t = re.sub(r'\s*\|\s*', ' ', t).strip()
+            # лишнее двоеточие в конце строки («…ГОСТ 555-2005:»)
+            if t.endswith(':') and t.count(':') > 1:
+                t = t[:-1].rstrip()
             out.append(t)
         return '\n'.join(out)
     # === КОНЕЦ ДОБАВЛЕНИЯ 4 ================================================
@@ -843,8 +960,14 @@ class OCRProcessor:
                 continue
             if re.fullmatch(r'[А-ЯA-Z]?\s*\(\d+:\d+\)', stripped):
                 continue
-            rare = len(re.findall(r'[|\[\]${}\^\\<>`]', stripped))
-            if rare >= 2 and len(stripped) < 40:
+            # Аннотации на чертеже вида «2 фаски», «3 радиус» — это не пункт ТТ
+            if re.fullmatch(r'\d{1,2}\s+[А-Яа-яЁё]{2,8}', stripped):
+                continue
+            # Символы, которых в тексте требований не бывает: остатки линий
+            # рамки, кавычки-артефакты и т.п. — строка почти наверняка мусорная.
+            if re.search(r'''[\[\]{}<>\\^~|_`'"]''', stripped):
+                continue
+            if stripped.count('$') >= 2 and len(stripped) < 40:
                 continue
             alnum = len(re.findall(r'[А-Яа-яЁёA-Za-z0-9]', stripped))
             if len(stripped) < 40 and alnum / len(stripped) < 0.6:
@@ -858,7 +981,7 @@ class OCRProcessor:
             # Отсекаем "Лист 1", "Лист 2", но НЕ трогаем "Лист Б-0-ПН-8..."
             if re.match(r'^Лист\s*\d+\s*$', stripped, re.IGNORECASE):
                 continue
-            if re.search(r'(.)\1\1', stripped):
+            if re.search(r'([А-Яа-яЁёA-Za-z])\1\1', stripped):
                 if not re.search(r'(\.{3,}|-{3,}|_{3,})', stripped):
                     continue
             garbage_words = 0
