@@ -41,7 +41,7 @@ class OCRProcessor:
         "подп.",
     )
 
-    def __init__(self, dpi=300, lang="rus", psm=6, char_whitelist="", min_area_ratio=0.0005, width_tolerance=0.3,
+    def __init__(self, dpi=300, lang="rus_gost", psm=6, char_whitelist="", min_area_ratio=0.0005, width_tolerance=0.3,
                  save_images=False, save_dir=None, use_advanced=True,
                  kernel_width=40, kernel_height=60, dilation_iterations=2,
                  debug=False, production_mode=True, frac_height_ratio=2.0, word_merge_kernel_width=15,
@@ -1096,6 +1096,6 @@ if __name__ == "__main__":
     with open(pdf_path, 'rb') as f:
         pdf_bytes = f.read()
 
-    processor = OCRProcessor(dpi=300, lang="rus", psm=6, debug=args.debug, production_mode=False)
+    processor = OCRProcessor(dpi=300, lang="rus_gost", psm=6, debug=args.debug, production_mode=False)
     text = processor.extract_text(pdf_bytes, "debug")
     print(text)

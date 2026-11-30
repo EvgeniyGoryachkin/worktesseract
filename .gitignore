@@ -15,3 +15,7 @@ test_server/pdf_storage/*
 !pdf/processed/
 !pdf/results/
 !pdf/tresh/
+# debug / runtime artifacts
+ocr_debug/
+tt_debug/
+.pytest_cache/

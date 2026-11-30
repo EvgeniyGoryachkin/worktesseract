@@ -4,7 +4,13 @@ import sqlite3
 from html import escape
 from pathlib import Path as FilePath
 from typing import Any
-
+from urllib.parse import quote
+from fastapi import HTTPException
+from fastapi.responses import FileResponse
+from corpus_export import export_tokens_to_corpus, corpus_stats, get_corpus_path
+from corpus_export import (
+    export_tokens_to_corpus, corpus_stats, get_corpus_path, export_stats, reset_export,
+)
 try:
     import fitz
 except Exception:  # pragma: no cover
@@ -196,11 +202,67 @@ async def process_uploaded_pdf(file_storage):
         raise ValueError(f"Обработка файлов типа '{file_type}' отключена через ENV.")
 
     result = processor.process(pdf_bytes, source_name=filename)
+    if str(os.getenv("CORPUS_AUTO_EXPORT", "1")).strip().lower() not in {"0", "false", "no", "off"}:
+        try:
+            result["corpus_export"] = export_tokens_to_corpus(db_path=get_token_db_path())
+        except Exception as exc:
+            result["corpus_export"] = {"error": str(exc)}
     preview_data_url = render_pdf_preview(pdf_bytes, _preview_blocks(result))
     if preview_data_url:
         result["preview_data_url"] = preview_data_url
     return result
 
+def build_corpus_card_html(corpus: dict | None = None, message: str | None = None,
+                           exports: dict | None = None) -> str:
+    corpus = corpus or {}
+    exports = exports or {}
+    path = escape(str(corpus.get("path") or "—"))
+    lines = int(corpus.get("lines") or 0)
+    modified = escape(str(corpus.get("modified") or "—"))
+    pending = int(exports.get("pending") or 0)
+    exported = int(exports.get("exported") or 0)
+    filtered = int(exports.get("filtered") or 0)
+    last_batch = escape(str(exports.get("last_batch") or "—"))
+    msg_html = (f'<p style="color:#0f766e;margin:10px 0 0;">{escape(str(message))}</p>'
+                if message else "")
+    return f"""
+    <div class="card">
+        <h3>Корпус для дообучения Tesseract</h3>
+        <p style="margin:4px 0;"><code>{path}</code></p>
+        <p style="margin:4px 0;">в буфере строк: <strong>{lines}</strong>, изменён: {modified}</p>
+        <p style="margin:4px 0;">
+            ожидают выгрузки: <strong>{pending}</strong> ·
+            уже в обучении: {exported} (из них отфильтровано {filtered}) ·
+            последний батч: <code>{last_batch}</code>
+        </p>
+        <form method="post" action="/corpus/export"
+              style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:12px;">
+            <select name="mode" style="padding:8px;border-radius:8px;border:1px solid #cbd5e1;">
+                <option value="pending">только новые (дневной цикл)</option>
+                <option value="append">все строки, дописать</option>
+                <option value="replace">перезаписать корпус из БД</option>
+            </select>
+            <label style="display:flex;gap:6px;align-items:center;font-size:13px;">
+                <input type="checkbox" name="mark" value="1" checked> помечать как использованные
+            </label>
+            <label style="display:flex;gap:6px;align-items:center;font-size:13px;">
+                <input type="checkbox" name="include_ocr" value="1"> включить OCR (.dwg.pdf)
+            </label>
+            <button type="submit" style="padding:9px 16px;background:#0f172a;color:white;border:none;border-radius:8px;cursor:pointer;">
+                Выгрузить из БД
+            </button>
+            <a href="/corpus/download">Скачать txt</a>
+        </form>
+        <form method="post" action="/corpus/reset" style="margin-top:10px;"
+              onsubmit="return confirm('Снять метки со всех строк? Они снова попадут в выгрузку.');">
+            <input type="hidden" name="confirm" value="yes">
+            <button type="submit" style="padding:7px 12px;background:#b91c1c;color:white;border:none;border-radius:8px;cursor:pointer;font-size:13px;">
+                Сбросить метки (переобучить всё)
+            </button>
+        </form>
+        {msg_html}
+    </div>
+    """
 
 app = FastAPI(title="Teach Tesseract Admin")
 app.add_middleware(SessionMiddleware, secret_key=os.getenv("ADMIN_SECRET_KEY", "teach-tesseract-admin-secret"))
@@ -245,7 +307,9 @@ def render_login_page(error_message: str | None = None) -> HTMLResponse:
     )
 
 
-def render_dashboard_page(stats: dict[str, Any]) -> HTMLResponse:
+def render_dashboard_page(stats: dict[str, Any], corpus: dict | None = None,
+                          message: str | None = None, exports: dict | None = None) -> HTMLResponse:
+    corpus_card = build_corpus_card_html(corpus, message, exports)
     rows = []
     for row in stats.get("tokens", []):
         rows.append(
@@ -290,6 +354,7 @@ def render_dashboard_page(stats: dict[str, Any]) -> HTMLResponse:
                         <div class="big">{stats.get('total_unique_tokens', 0)}</div>
                     </div>
                 </div>
+                {corpus_card}
                 <div class="card">
                     <h3>Токены</h3>
                     <table>
@@ -411,10 +476,11 @@ async def logout(request: Request):
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
-async def dashboard(request: Request):
+async def dashboard(request: Request, msg: str | None = None):
     if not is_logged_in(request):
         return RedirectResponse(url="/login")
-    return render_dashboard_page(get_unique_token_stats())
+    return render_dashboard_page(get_unique_token_stats(), corpus_stats(),
+                                 message=msg, exports=export_stats(get_token_db_path()))
 
 
 @app.api_route("/test", methods=["GET", "POST", "HEAD"], response_class=HTMLResponse)
@@ -430,7 +496,58 @@ async def test_view(request: Request, file: UploadFile | None = File(default=Non
         return render_test_page(result=result)
     except Exception as exc:
         return render_test_page(error_message=str(exc))
+@app.post("/corpus/export")
+async def corpus_export_view(request: Request, mode: str = Form(default="pending"),
+                             mark: str | None = Form(default=None),
+                             include_ocr: str | None = Form(default=None)):
+    if not is_logged_in(request):
+        return RedirectResponse(url="/login")
+    try:
+        info = export_tokens_to_corpus(db_path=get_token_db_path(), mode=mode,
+                                       mark=mark is not None, exclude_ocr=include_ocr is None)
+        message = (f"Выгрузка {info['batch']} ({mode}): +{info['added']} строк, "
+                   f"помечено {info['marked']}, в буфере {info['total_after']}, "
+                   f"ожидают {info.get('pending_after', '—')}")
+        if info.get("warning"):
+            message += f" — {info['warning']}"
+    except Exception as exc:
+        message = f"Ошибка выгрузки: {exc}"
+    return RedirectResponse(url=f"/dashboard?msg={quote(message)}", status_code=303)
 
+
+@app.get("/corpus/download")
+async def corpus_download(request: Request):
+    if not is_logged_in(request):
+        return RedirectResponse(url="/login")
+    path = get_corpus_path()
+    if not path.is_file():
+        return HTMLResponse("Корпус ещё не создан", status_code=404)
+    return FileResponse(str(path), media_type="text/plain; charset=utf-8", filename=path.name)
+
+@app.post("/corpus/reset")
+async def corpus_reset_view(request: Request, confirm: str = Form(default="")):
+    if not is_logged_in(request):
+        return RedirectResponse(url="/login")
+    if confirm != "yes":
+        return RedirectResponse(url="/dashboard?msg=Сброс+отменён", status_code=303)
+    count = reset_export(get_token_db_path())
+    return RedirectResponse(url=f"/dashboard?msg={quote(f'Снято меток: {count}')}", status_code=303)
+
+@app.get("/api/corpus/stats")
+async def api_corpus_stats(request: Request):
+    if not is_logged_in(request):
+        raise HTTPException(status_code=401, detail="login required")
+    return {"corpus": corpus_stats(), "export": export_stats(get_token_db_path())}
+
+
+@app.post("/api/corpus/export")
+async def api_corpus_export(request: Request, mode: str = "pending", mark: bool = True,
+                            include_ocr: bool = False, token: str | None = None):
+    api_token = os.getenv("CORPUS_API_TOKEN", "")
+    if not (is_logged_in(request) or (api_token and token == api_token)):
+        raise HTTPException(status_code=401, detail="login or token required")
+    return export_tokens_to_corpus(db_path=get_token_db_path(), mode=mode,
+                                   mark=mark, exclude_ocr=not include_ocr)
 
 if __name__ == "__main__":
     import uvicorn

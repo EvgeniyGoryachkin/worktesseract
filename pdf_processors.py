@@ -79,6 +79,16 @@ class TokenStorage:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_processed_blocks_source_file ON processed_blocks(source_file)"
             )
+                        # метки выгрузки в обучение (дневной цикл)
+            existing = {row[1] for row in conn.execute("PRAGMA table_info(unique_tokens)")}
+            for name, ddl in (("exported_at", "TEXT"),
+                              ("export_batch", "TEXT"),
+                              ("export_count", "INTEGER NOT NULL DEFAULT 0")):
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE unique_tokens ADD COLUMN {name} {ddl}")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_unique_tokens_exported_at ON unique_tokens(exported_at)"
+            )
 
     @staticmethod
     def _normalize_token(token):
