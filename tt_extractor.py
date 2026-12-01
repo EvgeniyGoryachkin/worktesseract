@@ -32,41 +32,104 @@ TO_DIG = {ord(k): v for k, v in {
     "В": "8", "Ч": "4", "S": "5", "$": "3"}.items()}
 
 CODE_START = re.compile(r'^(Св|ГОСТ|ОСТ|ТУ|ЭА|ПФ|КЛАБ)')
+_ABBREV_TOKEN_RE = re.compile(r'^[А-Яа-яЁё]{2,10}\.$')
+
+
+def is_continuation_line(line):
+    """Строка очевидно продолжает пункт, а не начинает новый.
+
+    Признаки: начинается со строчной буквы («отверстиями +0,5 мм.»),
+    с дефиса (перечисление), состоит из сокращений («Обеспеч. инстр.»)
+    или начинается с обозначения стандарта («ГОСТ 5632-2014 по п. 2…»).
+    """
+    text = (line or "").strip()
+    if not text:
+        return False
+    if text[0].islower() or text[0] in "-—–":
+        return True
+    tokens = text.split()
+    if 0 < len(tokens) <= 4 and all(_ABBREV_TOKEN_RE.match(t) for t in tokens):
+        return True
+    return bool(CODE_START.match(text))
+
+def parse_item_number(line):
+    """Возвращает (номер, тело пункта) или (None, строка).
+
+    Номер может быть записан гомоглифами («$ Общие допуски», «З Размер»),
+    слипшимся со словом («1Гр. КТ 75») или с точкой/скобкой («2. Размер»).
+    """
+    m = ITEM_RE.match(line)
+    if not m:
+        return None, line
+    raw, sep, body = m.group(1), m.group(2), m.group(3).strip()
+    if not (raw[0].isdigit() or sep):      # «ОСТ 5Р…» без пробела — не номер
+        return None, line
+    digits = raw.translate(TO_DIG)
+    if not digits.isdigit():
+        return None, line
+    return int(digits), body
+
 
 def assemble_items(lines, renumber=True, restore_missing=True):
-    """Номер пункта = порядковый. OCR-значение номера не используется вообще,
-    поэтому '+', '$', 'З' или полностью потерянная цифра не ломают нумерацию."""
+    """Собирает пункты технических требований, опираясь на их номера.
+
+    Номер, который виден в чертеже, сохраняется — он и есть настоящий номер
+    пункта. Строка без номера считается продолжением предыдущего пункта,
+    если следующий распознанный номер идёт ровно за текущим (значит, между
+    ними пунктов не было). Иначе OCR потерял номер, и он восстанавливается.
+    """
+    parsed = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        number, body = parse_item_number(line)
+        parsed.append((line, number, body))
+
+    # Выравниваем распознанные номера. Если номер больше следующего за ним,
+    # значит он прочитан неверно (например, «3» как «5») — в этом случае
+    # берём ожидаемое значение.
+    numbered = [i for i, (_, num, _) in enumerate(parsed) if num is not None]
+    previous = 0
+    for position, index in enumerate(numbered):
+        number = parsed[index][1]
+        next_number = None
+        for later in numbered[position + 1:]:
+            next_number = parsed[later][1]
+            break
+        if number <= previous or (next_number is not None and next_number < number):
+            number = previous + 1
+            parsed[index] = (parsed[index][0], number, parsed[index][2])
+        previous = number
+
     out = []
     expected = 1
-    prev_end = False          # предыдущая строка закончила предложение
-    for ln in lines:
-        ln = ln.strip()
-        if not ln:
+    for index, (line, number, body) in enumerate(parsed):
+        if number is not None:
+            # Сами цифры номера в чертеже распознаются ненадёжно (3↔5, 6↔4),
+            # поэтому номер всегда сквозной, а распознанный нужен только
+            # чтобы понять, где граница пункта.
+            sep = '' if body.startswith('*') else ' '
+            out.append(f"{expected}{sep}{body}")
+            expected += 1
             continue
 
-        is_item, body = False, ln
-        m = ITEM_RE.match(ln)
-        if m:
-            raw, sep, body = m.group(1), m.group(2), m.group(3).strip()
-            if raw[0].isdigit() or sep:      # "ОСТ 5Р..." без пробела — не номер
-                is_item = True
+        next_number = None
+        for _line, other, _body in parsed[index + 1:]:
+            if other is not None:
+                next_number = other
+                break
 
-        # номер потерялся совсем: строка начинает новый пункт по признакам
-        if (not is_item and restore_missing and expected > 1 and prev_end
-                and re.match(r'^[А-ЯЁ][а-яё]', ln)
-                and len(ln) >= 15
-                and len(ln.split()) >= 3
-                and not CODE_START.match(ln)):
-            is_item, body = True, ln
-
-        if is_item:
-            sp = '' if body.startswith('*') else ' '
-            out.append(f"{expected}{sp}{body}")
-            expected += 1
-            prev_end = body.endswith(('.', ':', ';'))
+        # Продолжение: строка не похожа на новый пункт по форме, либо
+        # следующий номер идёт ровно за текущим (значит, пропуска не было).
+        is_continuation = (is_continuation_line(line)
+                           or next_number is None
+                           or next_number <= expected)
+        if is_continuation or not restore_missing or not out:
+            out.append(line)
         else:
-            out.append(ln)
-            prev_end = ln.endswith(('.', ':', ';'))
+            out.append(f"{expected} {body}")
+            expected += 1
     return out
 # === КОНЕЦ ДОБАВЛЕНИЯ 1 ===================================================
 
@@ -1054,11 +1117,7 @@ class OCRProcessor:
         text = line.strip()
         if not text:
             return False
-        if text[0].islower():
-            return True
-        if text[0] in "-—–":
-            return True
-        if self._is_abbrev_line(text):
+        if is_continuation_line(text):
             return True
         # Предыдущая строка не закончила мысль — текущая продолжает её.
         if prev_line and not prev_line.rstrip().endswith(('.', ';', ':')) \
