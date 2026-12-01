@@ -72,33 +72,39 @@ def assemble_items(lines, renumber=True, restore_missing=True):
 
 
 class OCRProcessor:
+    # Признаки штампа / ЭЦП / основной надписи. Раньше это были подстроки
+    # с обязательным пробелом в конце, поэтому «Владелец подписи:»,
+    # «Сертификат:» или «Сборочный чертеж» (без хвостового пробела)
+    # не отсеивались и попадали в технические требования.
     _STAMP_MARKERS = (
-        "документ подписан ",
-        "сертификат ",
-        "владелец подписи ",
-        "действительно с ",
-        "копировал ",
-        "копиробал ",
-        "версия: ",
-        "эцп ",
-        "лит. ",
-        "масса ",
-        "масшт ",
-        "сборочный чертеж ",
-        "формат а4 ",
-        "формат а3 ",
-        "формат а2 ",
-        "формат а1 ",
-        "формат а0 ",
+        "документ подписан",
+        "сертификат",
+        "владелец подписи",
+        "действительно с",
+        "копировал",
+        "копиробал",
+        "версия:",
+        "эцп",
+        "укэп",
+        "унэп",
+        "сборочный чертеж",
+        "формат а",
         # Штампы и основная надпись:
-        "т.контр. ",
-        "н.контр. ",
-        "разраб. ",
-        "пров. ",
-        "утв. ",
-        "№ докум. ",
-        "подп. ",
+        "т.контр.",
+        "н.контр.",
+        "разраб.",
+        "пров.",
+        "утв.",
+        "№ докум.",
+        "подп.",
     )
+    # Короткие поля основной надписи: «Лит.», «Масса», «Масштаб»
+    _STAMP_FIELDS_RE = re.compile(r"^(лит\.|масса|масшт\w*\.?)\b", re.IGNORECASE)
+    # Строка-пункт: номер (возможны гомоглифы) + пробел + слово с заглавной (или «*»)
+    _ITEM_LINE_RE = re.compile(
+        r'^\s*[\dОOЗз$SбБВЧ+]{1,2}(?:[.)]\s*|\s*\*\s*|\s+|(?=[А-ЯЁ][а-яё]))[А-ЯЁ]')
+    # Строка-сокращение, продолжающая пункт: «Обеспеч. инстр.»
+    _ABBREV_TOKEN_RE = re.compile(r'^[А-Яа-яЁё]{2,10}\.$')
 
     def __init__(self, dpi=300, lang="rus_gost", psm=6, char_whitelist="", min_area_ratio=0.0005, width_tolerance=0.3,
                  save_images=False, save_dir=None, use_advanced=True,
@@ -262,8 +268,14 @@ class OCRProcessor:
     def _is_stamp_block(self, text):
         if not text:
             return False
-        low = text.lower()
-        return any(m in low for m in self._STAMP_MARKERS)
+        low = re.sub(r"\s+", " ", text.lower()).strip()
+        if any(marker in low for marker in self._STAMP_MARKERS):
+            return True
+        # «Лит. | Масса | Масштаб» — поля основной надписи, но только в
+        # короткой строке: в требованиях слово «масса» бывает в предложении.
+        if len(low.split()) <= 4 and self._STAMP_FIELDS_RE.match(low):
+            return True
+        return False
 
     def _find_fraction_line(self, word_roi):
         """Ищет горизонтальную линию-разделитель дроби внутри ROI.
@@ -934,6 +946,10 @@ class OCRProcessor:
             # OCR иногда приклеивает к номеру пункта лишнюю строчную букву
             # («5о Необработанные…») — убираем её, номер восстановит assemble_items
             t = re.sub(r'^([\dОOЗз$SбБВЧ+]{1,2})[.)]?\s*[оаиеыуяюь]{1,2}\s+(?=[А-ЯЁ*])', r'\1 ', t)
+            # Мусорный обрывок перед номером пункта: «е 2 *Размер», «те $ Общие»
+            t = re.sub(r'^[А-Яа-яЁё]{1,3}\s+(?=[\dОOЗз$SбБВЧ+]{1,2}[.)]?\s*[А-ЯЁ*])', '', t)
+            # Номер пункта слипся со словом: «1Гр. КТ 75»
+            t = re.sub(r'^(\d{1,2})([А-ЯЁ][а-яё])', r'\1 \2', t)
             t = re.sub(r'\s+([,.;:)])', r'\1', t)
             t = re.sub(r'\(\s+', '(', t)
             t = re.sub(r'(?<=\d)(и|в|по|на|из|с|мм|м)(?=[\s.,;:]|$)', r' \1', t)
@@ -1027,6 +1043,66 @@ class OCRProcessor:
                 result.append(block)
         return result
 
+    @classmethod
+    def _is_abbrev_line(cls, text):
+        """Строка из сокращений: «Обеспеч. инстр.»"""
+        tokens = text.split()
+        return 0 < len(tokens) <= 4 and all(cls._ABBREV_TOKEN_RE.match(t) for t in tokens)
+
+    def _is_continuation_line(self, prev_line, line):
+        """Похоже ли, что строка продолжает пункт, а не является новой надписью."""
+        text = line.strip()
+        if not text:
+            return False
+        if text[0].islower():
+            return True
+        if text[0] in "-—–":
+            return True
+        if self._is_abbrev_line(text):
+            return True
+        # Предыдущая строка не закончила мысль — текущая продолжает её.
+        if prev_line and not prev_line.rstrip().endswith(('.', ';', ':')) \
+                and len(text.split()) >= 3:
+            return True
+        return False
+
+    @staticmethod
+    def _would_restore_item(prev_line, line):
+        """Строка похожа на пункт, у которого OCR потерял номер.
+
+        Условия те же, что использует assemble_items при восстановлении
+        нумерации: предыдущая строка закончила мысль, а новая начинается
+        с заглавной буквы и содержит не меньше трёх слов.
+        """
+        return bool(
+            prev_line
+            and prev_line.rstrip().endswith(('.', ':', ';'))
+            and re.match(r'^[А-ЯЁ][а-яё]', line)
+            and len(line) >= 15
+            and len(line.split()) >= 3
+            # Похоже на обычный текст, а не на «Итлост Б-0-ПН-8 ГОСТ … АО ж,»
+            and len(re.findall(r'[а-яё]{2,}', line)) >= 2
+            and not CODE_START.match(line)
+        )
+
+    def _trim_to_items(self, lines):
+        """Оставляет только технические требования: пункты и их продолжения.
+
+        Всё остальное — заголовки таблиц, выноски на чертеже, материал из
+        основной надписи — отбрасывается: такие строки не начинают новый
+        пункт и не продолжают предыдущий.
+        """
+        if not any(self._ITEM_LINE_RE.match(line) for line in lines):
+            return lines
+        result = []
+        for line in lines:
+            prev_line = result[-1] if result else ""
+            if self._ITEM_LINE_RE.match(line) or self._would_restore_item(prev_line, line):
+                result.append(line)
+            elif prev_line and self._is_continuation_line(prev_line, line):
+                result.append(line)
+        return result
+
     # === ДОБАВЛЕНО 5: сбор строк страницы + нумерация пунктов =============
     def extract_with_blocks(self, pdf_bytes, file_name):
         images = self.pdf_to_images(pdf_bytes)
@@ -1056,14 +1132,12 @@ class OCRProcessor:
                 for b in sorted_blocks:
                     print(f"  [sort] bbox={b['bbox']}")
 
-            # === ДОБАВЛЕНО 5a: собираем строки, а не абзацы ===
-            page_lines = []
-            # === КОНЕЦ ДОБАВЛЕНИЯ 5a ===
-
+            # === ДОБАВЛЕНО 5a: распознаём блоки и чистим строки ===
+            block_results = []
             for block_info in sorted_blocks:
                 block_text, _, _ = self.extract_text_from_block(
-                    image, 
-                    block_info['bbox'], 
+                    image,
+                    block_info['bbox'],
                     apply_drawing_filter=False)
                 cleaned = self.clean_text(block_text)
                 if not cleaned:
@@ -1077,16 +1151,29 @@ class OCRProcessor:
                     if self.debug:
                         print(f"  Блок {block_info['bbox']} отброшен как штамп/служебное")
                     continue
-
-                # === ДОБАВЛЕНО 5b: разбиваем на строки и добавляем в page_lines ===
                 lines = [l for l in cleaned.split('\n') if l.strip()]
+                items = sum(1 for l in lines if self._ITEM_LINE_RE.match(l))
                 if self.debug:
-                    print(f"  [block] bbox={block_info['bbox']} строк={len(lines)}")
+                    print(f"  [block] bbox={block_info['bbox']} строк={len(lines)} пунктов={items}")
                     for l in lines:
                         print("     |", l)
+                block_results.append((block_info['bbox'], lines, items, cleaned))
+
+            # Оставляем только блоки с нумерованными пунктами: технические
+            # требования. Штампы, таблицы и одиночные надписи отбрасываются.
+            if block_results:
+                max_items = max(items for _, _, items, _ in block_results)
+                if max_items >= 2:
+                    block_results = [b for b in block_results if b[2] >= 1]
+
+            page_lines = []
+            for _bbox, lines, _items, cleaned in block_results:
                 page_lines.extend(lines)
                 all_blocks.append(cleaned)
-                # === КОНЕЦ ДОБАВЛЕНИЯ 5b ===
+
+            if page_lines:
+                page_lines = self._trim_to_items(page_lines)
+            # === КОНЕЦ ДОБАВЛЕНИЯ 5a ===
 
             # === ДОБАВЛЕНО 5c: нумерация пунктов через assemble_items ===
             if page_lines:

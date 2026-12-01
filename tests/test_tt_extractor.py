@@ -115,5 +115,82 @@ class AssembleItemsTests(unittest.TestCase):
         ])
 
 
+class TrimToItemsTests(unittest.TestCase):
+    def setUp(self):
+        self.processor = OCRProcessor(lang="rus_gost", production_mode=False,
+                                      save_dir="/tmp/tt_tests")
+
+    def test_header_before_first_item_is_dropped(self):
+        lines = [
+            "---- СХОдНЫй контур - ГОСГ 13755-81",
+            "Степень точности",
+            "1 Гр. КТ 75 ОСТ 95-10-72.",
+            "2*Размер обеспеч. инстр.",
+        ]
+        self.assertEqual(self.processor._trim_to_items(lines), [
+            "1 Гр. КТ 75 ОСТ 95-10-72.",
+            "2*Размер обеспеч. инстр.",
+        ])
+
+    def test_trailing_drawing_note_is_dropped(self):
+        lines = [
+            "1 Гр. КТ 75 ОСТ 95-10-72.",
+            "2 Маркировать обозначение изделия по бирке.",
+            "8 отв. фФЯН13(+022",
+            ") нЕТТОТВЫ паль О72Х16НАБ",
+        ]
+        self.assertEqual(self.processor._trim_to_items(lines), [
+            "1 Гр. КТ 75 ОСТ 95-10-72.",
+            "2 Маркировать обозначение изделия по бирке.",
+        ])
+
+    def test_abbreviation_continuation_is_kept(self):
+        lines = [
+            "1 Неуказанные радиусы скруглений 0,4 мм.",
+            "Обеспеч. инстр.",
+            "2 Необработанные поверхности очистить от загрязнений, ржавчины и",
+            "окалины.",
+            "3 Покрытие: Хим. Фос. прм.",
+        ]
+        self.assertEqual(self.processor._trim_to_items(lines), [
+            "1 Неуказанные радиусы скруглений 0,4 мм.",
+            "Обеспеч. инстр.",
+            "2 Необработанные поверхности очистить от загрязнений, ржавчины и",
+            "окалины.",
+            "3 Покрытие: Хим. Фос. прм.",
+        ])
+
+    def test_item_with_space_before_asterisk_is_kept(self):
+        lines = [
+            "1 *Размеры для справок.",
+            "2 Отклонение от симметричного расположения надписей",
+            "относительно центра отверстий не более 1 мм.",
+        ]
+        self.assertEqual(self.processor._trim_to_items(lines), lines)
+
+    def test_item_with_lost_number_is_kept(self):
+        """Номер пункта потерялся в OCR — строка не должна пропасть."""
+        lines = [
+            "2 Отклонение от симметричного расположения надписей",
+            "трафаретной черной нейтральной 45971-01 ТУ 29-02-889-94.",
+            "Для надписей шрифт 6-Пр5 ГОСТ 26.020-80, кроме указанных особо.",
+            "Толщина линий от 1 мм до 1,5 мм.",
+            "5 Остальные технические требования по ОСТ4А ГО.070.015.",
+        ]
+        self.assertEqual(self.processor._trim_to_items(lines), lines)
+
+    def test_item_with_glued_number_is_kept(self):
+        """«1Гр. КТ 75 ОСТ 95-10-72.» — номер слипся со словом."""
+        lines = [
+            "1Гр. КТ 75 ОСТ 95-10-72.",
+            "2 *Размер обеспеч. инстр.",
+        ]
+        self.assertEqual(self.processor._trim_to_items(lines), lines)
+
+    def test_text_without_items_is_returned_as_is(self):
+        lines = ["Текст без пунктов", "вторая строка"]
+        self.assertEqual(self.processor._trim_to_items(lines), lines)
+
+
 if __name__ == "__main__":
     unittest.main()
