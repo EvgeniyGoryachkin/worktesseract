@@ -650,6 +650,46 @@ class OCRProcessor:
             print(f"Найдено {len(text_blocks)} текстовых блоков из {len(contours)} контуров")
         return text_blocks
 
+    @staticmethod
+    def _is_sheet_container(block, page_area):
+        """Блок-«контейнер»: покрывает почти весь лист.
+
+        После дилатации требования, основная надпись и ЭЦП иногда склеиваются
+        в один блок на весь лист. Сам по себе он не бесполезен (иногда только
+        в нём и есть текст), но он не должен «съедать» компактные блоки.
+        """
+        if not page_area:
+            return False
+        return block['width'] * block['height'] >= 0.6 * page_area
+
+    def _drop_redundant_containers(self, block_results, page_area):
+        """Убирает контейнеры на весь лист, если внутри есть компактный блок с пунктами.
+
+        Такой компактный блок — это и есть технические требования, и строки в
+        нём распознаются точнее (в частности, строка с «дробью» в обозначении
+        материала). Если компактного блока с пунктами нет, контейнер остаётся:
+        иногда требования есть только в нём.
+        """
+        if not block_results or not page_area:
+            return block_results
+
+        def bbox_inside(inner, outer):
+            ix, iy, iw, ih = inner
+            ox, oy, ow, oh = outer
+            return (ix >= ox - 5 and iy >= oy - 5
+                    and ix + iw <= ox + ow + 5 and iy + ih <= oy + oh + 5)
+
+        def is_container(bbox):
+            return bbox[2] * bbox[3] >= 0.6 * page_area
+
+        compact_with_items = [b for b in block_results
+                              if not is_container(b[0]) and b[2] >= 2]
+        if not compact_with_items:
+            return block_results
+        return [b for b in block_results
+                if not is_container(b[0])
+                or not any(bbox_inside(compact[0], b[0]) for compact in compact_with_items)]
+
     def _merge_adjacent_boxes(self, blocks):
         if not blocks:
             return []
@@ -899,22 +939,93 @@ class OCRProcessor:
         junk = len(re.findall(r"[|\[\]{}<>\\^~=!$]", text))
         return 2 * words + digits - 6 * junk
 
+    def _ocr_region_gray(self, block_image, y0, y1, x0, x1):
+        """OCR области без бинаризации и без whitelist — как в ocr_processor.
+
+        Мелкий «узкий» шрифт на чертежах иногда читается лучше без пороговой
+        обработки: Otsu на тонких штрихах сливает соседние символы, а
+        whitelist отбрасывает нужные знаки. Так распознаётся, например,
+        материал «Лист Б-О-ПН-8 ГОСТ 19905-2015/08Х18Н10Т-М4б ГОСТ 7350-77».
+        """
+        h, w = block_image.shape[:2]
+        pad = 4
+        roi = block_image[max(0, y0 - pad):min(h, y1 + pad), max(0, x0 - pad):min(w, x1 + pad)]
+        if roi.size == 0 or roi.shape[0] < 8 or roi.shape[1] < 8:
+            return ""
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        upscaled = cv2.resize(gray, None, fx=2.5, fy=2.5, interpolation=cv2.INTER_CUBIC)
+        return pytesseract.image_to_string(upscaled, lang=self.lang, config='--psm 7').strip()
+
+    def _count_valid_codes(self, text):
+        """Сколько в тексте корректно записанных обозначений ГОСТ/ОСТ/ТУ.
+
+        «ГОСТ 19905-2015» — корректно, «ГОСТ 199054-2015» — нет: в номере
+        лишняя цифра, значит вариант распознавания испорчен.
+        """
+        count = 0
+        for match in re.finditer(r'(?:ГОСТ|ОСТ|ТУ)\s+([0-9.]{2,10})-([0-9]{2,4})', text):
+            if 4 <= len(match.group(1)) <= 5:
+                count += 1
+        return count
+
+    def _ocr_region_best(self, block_image, y0, y1, x0, x1):
+        """Лучший из двух способов распознавания области: с бинаризацией и без."""
+        voted = self._ocr_region_voted(block_image, y0, y1, x0, x1)
+        gray = self._ocr_region_gray(block_image, y0, y1, x0, x1)
+        if not gray:
+            return voted
+        if not voted:
+            return gray
+        # Приоритет варианту с более корректными обозначениями стандартов:
+        # на мелком шрифте бинаризация иногда склеивает лишнюю цифру в номере.
+        gray_codes = self._count_valid_codes(gray)
+        voted_codes = self._count_valid_codes(voted)
+        if gray_codes != voted_codes:
+            return gray if gray_codes > voted_codes else voted
+        # Стандарты распознаны одинаково — берём grayscale: он меньше
+        # «склеивает» соседние символы, но только если в нём нет мусора.
+        if not re.search(r'[|\[\]{}<>\\^~=!$]', gray):
+            return gray
+        if self._text_quality(gray) > self._text_quality(voted):
+            return gray
+        return voted
+
+    @staticmethod
+    def _looks_like_fraction(left_txt, num_txt, den_txt, line_width, block_width):
+        """Похоже ли, что найденная линия — дробная черта, а не рамка чертежа.
+
+        «Дробь» здесь — не только числа: материал записывают как
+        «Лист Б-О-ПН-8 ГОСТ 19905-2015/08Х18Н10Т-М4б ГОСТ 7350-77».
+        Поэтому требуем лишь непустые зоны разумной длины; линию, растянутую
+        почти на весь блок (рамка листа), отбрасываем.
+        """
+        if not left_txt or not num_txt or not den_txt:
+            return False
+        if line_width > 0.9 * block_width:
+            return False
+
+        def plausible(text):
+            return len(text) <= 60 and len(text.split()) <= 8
+
+        return len(left_txt) <= 60 and plausible(num_txt) and plausible(den_txt)
+
     def _extract_with_complex_layout(self, block_image):
-        """Находит линию дроби и режет блок на зоны, не захватывая лишний чертеж."""
+        """Ищет дробную черту и режет блок на зоны: подпись / числитель / знаменатель."""
         gray = cv2.cvtColor(block_image, cv2.COLOR_BGR2GRAY)
         _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-        # Ищем длинную горизонтальную линию
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (50, 1))
-        lines = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
-        contours, _ = cv2.findContours(lines, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        lines_mask = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel)
+        contours, _ = cv2.findContours(lines_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
             return None
-        best_cnt = max(contours, key=cv2.contourArea)
-        lx, ly, lw, lh = cv2.boundingRect(best_cnt)
+        lx, ly, lw, lh = cv2.boundingRect(max(contours, key=cv2.contourArea))
         if lw < 50 or lx < 20:
             return None
+        return self._split_block_by_line(block_image, lx, ly, lw, lh)
+
+    def _split_block_by_line(self, block_image, lx, ly, lw, lh):
+        """Режет блок по найденной линии и распознаёт зоны по отдельности."""
         h, w = block_image.shape[:2]
-        # !!! ГЛАВНЫЙ ФИКС С ОБРЕЗКОЙ !!!
         # Берем полосу высотой +-40 пикселей от линии, чтобы не захватить чертеж сверху
         left_y0, left_y1 = max(0, ly - 40), min(h, ly + 40)
         num_y0, num_y1 = max(0, ly - 60), max(0, ly - 2)
@@ -922,13 +1033,16 @@ class OCRProcessor:
         # Нижняя часть начинается сразу под знаменателем
         bottom_start = min(h, ly + lh + 60)
 
-        # Числитель/знаменатель/подпись распознаём в трёх вариантах с
-        # голосованием: на этом материале Tesseract иначе путает 3/5 и I/1.
-        left_txt = self._ocr_region_voted(block_image, left_y0, left_y1, 0, lx)
-        num_txt = self._ocr_region_voted(block_image, num_y0, num_y1, lx, w)
-        den_txt = self._ocr_region_voted(block_image, den_y0, den_y1, lx, w)
-        bottom_part = block_image[bottom_start:h, 0:]
+        # Подпись/числитель/знаменатель пробуем двумя способами: с бинаризацией
+        # (и голосованием вариантов) и без неё — выбираем более осмысленный.
+        left_txt = self._ocr_region_best(block_image, left_y0, left_y1, 0, lx)
+        num_txt = self._ocr_region_best(block_image, num_y0, num_y1, lx, w)
+        den_txt = self._ocr_region_best(block_image, den_y0, den_y1, lx, w)
+        if not self._looks_like_fraction(left_txt, num_txt, den_txt, lw, w):
+            return None
+
         bottom_txt = ""
+        bottom_part = block_image[bottom_start:h, 0:]
         if bottom_part.size:
             gray_bottom = cv2.cvtColor(bottom_part, cv2.COLOR_BGR2GRAY)
             _, thresh_bottom = cv2.threshold(gray_bottom, 0, 255,
@@ -936,13 +1050,17 @@ class OCRProcessor:
             bottom_up = cv2.resize(thresh_bottom, None, fx=2.5, fy=2.5,
                                    interpolation=cv2.INTER_CUBIC)
             bottom_txt = self._ocr(bottom_up, psm=6)
-        if not left_txt or not num_txt or not den_txt:
-            return None
-        num_txt = re.sub(r'\s+', ' ', num_txt)
-        den_txt = re.sub(r'\s+', ' ', den_txt)
+
+        num_txt = re.sub(r'\s+', ' ', num_txt).strip()
+        den_txt = re.sub(r'\s+', ' ', den_txt).strip()
+        # Висячая пунктуация на стыке зон: «Лист,» + «Б-О-ПН-8…»
+        left_txt = left_txt.strip().rstrip(',;:')
+        num_txt = num_txt.strip(' ,;:')
+        den_txt = den_txt.strip(' ,;:')
         first_line = f"{left_txt} {num_txt}/{den_txt}"
-        result = f"{first_line}\n{bottom_txt}" if bottom_txt else first_line
-        return result
+        if bottom_txt:
+            return f"{first_line}\n{bottom_txt}"
+        return first_line
 
     def _ocr_block_plain(self, block_image):
         """Обычное распознавание блока целиком (psm 4)."""
@@ -1076,8 +1194,14 @@ class OCRProcessor:
             result.append(line)
         return '\n'.join(result)
 
-    def _suppress_overlapping_boxes(self, blocks):
-        """Удаляет блоки, которые сильно накладываются друг на друга (IoU > 0.3)."""
+    def _suppress_overlapping_boxes(self, blocks, page_area=None):
+        """Удаляет блоки, которые сильно накладываются друг на друга (IoU > 0.3).
+
+        Исключение: блок-«контейнер» на весь лист не должен вытеснять
+        компактный блок, лежащий внутри него. Иначе на чертежах, где после
+        дилатации всё склеилось в один блок, теряются компактные блоки
+        технических требований (в них строка с дробью читается корректно).
+        """
         if not blocks:
             return []
         # Сортируем по площади (от больших к меньшим)
@@ -1098,6 +1222,10 @@ class OCRProcessor:
                     inter_area = (inter_x2 - inter_x1) * (inter_y2 - inter_y1)
                     area1 = w1 * h1
                     area2 = ew1 * eh1
+                    # Компактный блок внутри контейнера — не дубль, а уточнение
+                    if (self._is_sheet_container(existing, page_area)
+                            and not self._is_sheet_container(block, page_area)):
+                        continue
                     # Если блок на 30% лежит внутри другого, считаем его дублем
                     if inter_area / min(area1, area2) > 0.3:
                         keep = False
@@ -1172,11 +1300,13 @@ class OCRProcessor:
         for page_idx, image in enumerate(images):
             if self.debug:
                 print(f"\n--- Страница {page_idx+1} ---")
+            page_area = float(image.shape[0] * image.shape[1])
             text_blocks = self.detect_text_blocks(image)
             if not text_blocks:
                 continue
             text_blocks = self._merge_adjacent_boxes(text_blocks)
-            text_blocks = self._suppress_overlapping_boxes(text_blocks)
+            text_blocks = self._suppress_overlapping_boxes(
+                text_blocks, page_area=page_area)
             main_blocks = self.filter_noise_blocks(
                 image, text_blocks,
                 min_words_per_row=2,
@@ -1219,11 +1349,16 @@ class OCRProcessor:
                 block_results.append((block_info['bbox'], lines, items, cleaned))
 
             # Оставляем только блоки с нумерованными пунктами: технические
-            # требования. Штампы, таблицы и одиночные надписи отбрасываются.
+            # требования. Одиночный «пункт» — это выноска или обозначение
+            # чертежа, поэтому такие блоки берём лишь когда других нет.
             if block_results:
+                # Контейнер на весь лист дублирует компактный блок требований —
+                # если такой компактный блок есть, контейнер не нужен.
+                block_results = self._drop_redundant_containers(block_results, page_area)
                 max_items = max(items for _, _, items, _ in block_results)
                 if max_items >= 2:
-                    block_results = [b for b in block_results if b[2] >= 1]
+                    block_results = [b for b in block_results
+                                     if b[2] == max_items or b[2] >= 2]
 
             page_lines = []
             for _bbox, lines, _items, cleaned in block_results:
