@@ -89,6 +89,30 @@ OCR_DILATION_ITERATIONS = env("OCR_DILATION_ITERATIONS", 3, int)
 OCR_CHAR_WHITELIST = env("OCR_CHAR_WHITELIST", "")
 
 # ============================================================
+# Text layer: технические требования по нумерации пунктов
+# ============================================================
+# Текстовый слой чертежей КОМПАС (cdw.pdf) читается надёжнее OCR, но пункты
+# ТТ разбиты на несколько блоков и перемешаны с размерами и штампом.
+# Поэтому требования собираются по нумерации: 1, 2, 3 ... с продолжениями.
+#
+# TAT_USE_NUMBERING       — включить сбор ТТ по нумерации (иначе старый фильтр)
+# TAT_MIN_ITEMS           — сколько пунктов нужно найти, чтобы доверять разбору
+# TAT_STAMP_WIDTH_PT      — ширина зоны основной надписи, pt (185 мм + запас)
+# TAT_STAMP_HEIGHT_PT     — высота зоны основной надписи, pt (55 мм + запас)
+# TAT_FRAME_X_RATIO       — правая граница боковой рамки (доля ширины листа)
+# TAT_COLUMN_TOLERANCE_RATIO — допуск кластеризации пунктов по X (доля ширины)
+# TAT_GLYPH_FIX           — чинить символы GOST type A (Ç→Ø, Å→°, ã)
+# TAT_KEEP_SUBLINES       — продолжения пункта отдельными строками
+TAT_USE_NUMBERING = env("TAT_USE_NUMBERING", True, bool)
+TAT_MIN_ITEMS = env("TAT_MIN_ITEMS", 2, int)
+TAT_STAMP_WIDTH_PT = env("TAT_STAMP_WIDTH_PT", 560.0, float)
+TAT_STAMP_HEIGHT_PT = env("TAT_STAMP_HEIGHT_PT", 170.0, float)
+TAT_FRAME_X_RATIO = env("TAT_FRAME_X_RATIO", 0.07, float)
+TAT_COLUMN_TOLERANCE_RATIO = env("TAT_COLUMN_TOLERANCE_RATIO", 0.015, float)
+TAT_GLYPH_FIX = env("TAT_GLYPH_FIX", True, bool)
+TAT_KEEP_SUBLINES = env("TAT_KEEP_SUBLINES", True, bool)
+
+# ============================================================
 # Selection / Exclusion keywords
 # ============================================================
 SELECTION_KEYWORDS = env("SELECTION_KEYWORDS", "", list)

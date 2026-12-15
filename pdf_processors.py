@@ -35,6 +35,41 @@ except Exception:  # pragma: no cover
 from logger import logger
 from ocr_processor import OCRProcessor
 
+# ---------------------------------------------------------------------------
+# Текстовый слой: технические требования по нумерации пунктов
+# ---------------------------------------------------------------------------
+# Шрифт GOST type A в слое КОМПАС отдаёт символы Symbol_A:
+#   Ç → Ø (диаметр), Å → ° (градус), ´ → ', ã — служебный хвост обозначения.
+TL_GLYPHS = str.maketrans({
+    "Ç": "Ø",
+    "Å": "°",
+    "´": "'",
+    "ã": "",
+})
+
+# Номер пункта: «1 Материал», «2. Радиусы», «3) ...».
+# После номера обязателен разделитель (точка/скобка/пробел), иначе «Втулка»
+# разобралось бы как пункт 8, а «1•45Å» — как пункт 1.
+# В текстовом слое цифры точные (это не OCR), поэтому кириллические гомоглифы
+# здесь недопустимы: подпункт «Б - номер технологической позиции» иначе
+# превратился бы в пункт 6.
+TL_ITEM_NUMBER_RE = re.compile(
+    r"^\s*(?P<num>[0-9]{1,2})(?=[.)\s])(?:[.)]\s*|\s+)(?P<body>\S.*)$"
+)
+TL_HAS_WORD_RE = re.compile(r"[А-Яа-яЁёA-Za-z]{2,}")
+# Знаменатель дроби отдельной строкой: «2  по ГОСТ 6449.5-82.»
+TL_FRACTION_TAIL_RE = re.compile(r"^\s*\d[\d,.]*\s*(?:по|мм|шт|°|%|$)")
+# «Рисунок 1», "Рисунок 2" — подпись к виду, а не пункт требований.
+TL_FIGURE_CAPTION_RE = re.compile(r"^\s*Рисунок\s*\d+\s*\.?\s*$", re.IGNORECASE)
+# Тело пункта обычно начинается с заглавной буквы, «*», кавычки или скобки.
+TL_ITEM_UPPER_RE = re.compile(r"^[А-ЯЁA-Z*«\"(]")
+# Строка-пункт может начинаться с цифры: «57...65 HRC.», «3...5-Пр3 ГОСТ ...».
+TL_ITEM_TOKEN_RE = re.compile(r"\b(?:HRC|HB|HV|Ra|Rm|ГОСТ|ОСТ|ТУ)\b", re.IGNORECASE)
+# Размер основной надписи по ГОСТ 2.104 (185×55 мм) в пунктах + запас:
+# реальная ширина 539 pt (185 мм) плюс поля, высота — 55 мм плюс поля.
+TL_STAMP_WIDTH_PT = 560.0
+TL_STAMP_HEIGHT_PT = 170.0
+
 
 class TokenStorage:
     """Хранилище уникальных токенов текста для последующего обучения."""
@@ -286,6 +321,224 @@ class TextLayerPdfProcessor(BasePdfProcessor):
         )
 
     @staticmethod
+    def _env_setting(name, default):
+        """Настройка TAT_* из config_env; при недоступности — значение по умолчанию."""
+        try:
+            import config_env as cfg
+            return getattr(cfg, name, default)
+        except Exception:
+            return default
+
+    # ---------- сбор ТТ по нумерации пунктов ----------------------------
+    @classmethod
+    def _normalize_glyphs(cls, text):
+        """Чинит символы GOST type A из слоя КОМПАС: Ç→Ø, Å→°, ´→', ã — убрать."""
+        if not cls._env_setting("TAT_GLYPH_FIX", True):
+            return text
+        return str(text or "").translate(TL_GLYPHS)
+
+    @staticmethod
+    def _parse_item_number(text):
+        """Возвращает (номер, тело) для строки-пункта, иначе (None, None)."""
+        match = TL_ITEM_NUMBER_RE.match(str(text or ""))
+        if not match:
+            return None, None
+        return int(match.group("num")), match.group("body").strip()
+
+    @staticmethod
+    def _page_lines(page):
+        """Строки страницы с bbox.
+
+        Пункты ТТ в слое КОМПАС разбиты на несколько блоков, а размерная
+        таблица идёт в том же диапазоне Y, поэтому работаем строками, а не
+        блоками: только у строки есть координата X для отсечения «чужих»
+        элементов чертежа.
+        """
+        lines = []
+        for block in page.get_text("dict").get("blocks", []):
+            if block.get("type") != 0:
+                continue
+            for line in block.get("lines", []):
+                text = "".join(span.get("text", "") for span in line.get("spans", []))
+                text = re.sub(r"\s+", " ", text).strip()
+                if not text:
+                    continue
+                x0, y0, x1, y1 = line["bbox"]
+                lines.append({"text": text, "x0": x0, "y0": y0, "x1": x1, "y1": y1})
+        lines.sort(key=lambda item: (round(item["y0"], 1), item["x0"]))
+        return lines
+
+    @classmethod
+    def _is_stamp_zone(cls, line, width, height):
+        """Основная надпись (штамп) — правый нижний угол листа.
+
+        Размер штампа задаётся в пунктах (ГОСТ 2.104: 185×55 мм), а не в долях
+        листа: на A0 доля 0.78·H обрезала ТТ, которые физически выше штампа.
+        """
+        stamp_width = cls._env_setting("TAT_STAMP_WIDTH_PT", TL_STAMP_WIDTH_PT)
+        stamp_height = cls._env_setting("TAT_STAMP_HEIGHT_PT", TL_STAMP_HEIGHT_PT)
+        return (line["x0"] > width - stamp_width
+                and line["y0"] > height - stamp_height)
+
+    @classmethod
+    def _is_frame_zone(cls, line, width):
+        """Строки боковой рамки листа («Подп. и дата», «Инв. № подл.»)."""
+        return line["x1"] < cls._env_setting("TAT_FRAME_X_RATIO", 0.07) * width
+
+    @staticmethod
+    def _new_item(line, text):
+        return {
+            "lines": [text],
+            "bbox": [line["x0"], line["y0"], line["x1"], line["y1"]],
+        }
+
+    @staticmethod
+    def _append_subline(item, line):
+        """Добавляет продолжение пункта, растягивая bbox пункта.
+
+        Знаменатель дроби в слое идёт отдельной строкой («± t3» + «2 по ГОСТ»),
+        поэтому такие строки склеиваются через «/», остальные — как есть.
+        """
+        text = line["text"].strip()
+        if item["lines"] and len(text) <= 40 and TL_FRACTION_TAIL_RE.match(text):
+            item["lines"][-1] = f"{item['lines'][-1].rstrip()}/{text}"
+        else:
+            item["lines"].append(text)
+        bbox = item["bbox"]
+        item["bbox"] = [
+            min(bbox[0], line["x0"]), min(bbox[1], line["y0"]),
+            max(bbox[2], line["x1"]), max(bbox[3], line["y1"]),
+        ]
+
+    @staticmethod
+    def _looks_like_item_body(body):
+        """Похоже ли тело строки на текст требования, а не на размерную надпись.
+
+        Отсекает «2 отв. Ø22», «4 фаски», «1,6•45°» (строчная буква или символ
+        без слов), но оставляет «1 57...65 HRC.», «2 * Размеры для справок.». """
+        if not body:
+            return False
+        if TL_ITEM_UPPER_RE.match(body):
+            return True
+        if re.match(r"^[a-zа-яё]", body):
+            return False
+        return bool(TL_ITEM_TOKEN_RE.search(body))
+
+    @classmethod
+    def _split_columns(cls, entries, width):
+        """Делит пункты на колонки по X (ТТ могут идти в два столбца)."""
+        tolerance = max(10.0, cls._env_setting("TAT_COLUMN_TOLERANCE_RATIO", 0.015) * width)
+        columns = []
+        for entry in sorted(entries, key=lambda e: e["line"]["x0"]):
+            x0 = entry["line"]["x0"]
+            if columns and abs(x0 - columns[-1]["x0"]) <= tolerance:
+                columns[-1]["anchors"].append(entry)
+            else:
+                columns.append({"x0": x0, "anchors": [entry]})
+        # порядок колонок — по номеру первого пункта (1..16 справа, 17..22 слева)
+        columns.sort(key=lambda column: (min(e["num"] for e in column["anchors"]), column["x0"]))
+        return columns
+
+    @classmethod
+    def _collect_requirements(cls, page):
+        """Собирает пункты ТТ по нумерации, поддерживая несколько колонок.
+
+        Алгоритм:
+          1. строки страницы без штампа, боковой рамки и подписей «Рисунок N»;
+          2. якоря — строки вида «<номер> <тело требования>»:
+             номер + заглавная буква/«*»/токен (HRC, ГОСТ …), что отсекает
+             размерные надписи «2 отв. Ø22», «4 фаски»;
+          3. якоря группируются в колонки по X (ТТ в два столбца);
+          4. строки без номера привязываются к ближайшему якорю ВЫШЕ по Y,
+             если их X-диапазоны пересекаются — так продолжения не «переезжают»
+             в соседнюю колонку и не цепляют чертёж;
+          5. колонки выдаются в порядке номеров пунктов.
+        """
+        lines = cls._page_lines(page)
+        if not lines:
+            return []
+        width, height = page.rect.width, page.rect.height
+
+        candidates = []
+        for line in lines:
+            if cls._is_stamp_zone(line, width, height):
+                continue
+            if cls._is_frame_zone(line, width):
+                continue
+            if TL_FIGURE_CAPTION_RE.match(line["text"]):
+                continue
+            candidates.append(line)
+
+        entries = []
+        for line in candidates:
+            number, body = cls._parse_item_number(line["text"])
+            if number is None or not cls._looks_like_item_body(body):
+                continue
+            entries.append({
+                "num": number,
+                "line": line,
+                "item": cls._new_item(line, f"{number} {body}"),
+            })
+        if not entries:
+            return []
+
+        columns = cls._split_columns(entries, width)
+        eps = max(1.0, 0.004 * width)
+        anchor_ids = {id(entry["line"]) for entry in entries}
+
+        for line in candidates:
+            if id(line) in anchor_ids:
+                continue
+            owner = None
+            for entry in entries:
+                anchor_line = entry["line"]
+                if anchor_line["y0"] > line["y0"] + 1e-6:
+                    continue                      # якорь должен быть выше строки
+                if line["x1"] < anchor_line["x0"] - eps or line["x0"] > anchor_line["x1"] + eps:
+                    continue                      # другая колонка / чертёж
+                if owner is None or anchor_line["y0"] > owner["line"]["y0"]:
+                    owner = entry
+            if owner is None:
+                continue
+            if cls._is_noise_line(line["text"]):
+                continue
+            cls._append_subline(owner["item"], line)
+
+        result = []
+        for column in columns:
+            column_entries = sorted(column["anchors"],
+                                    key=lambda e: (e["line"]["y0"], e["line"]["x0"]))
+            result.extend(entry["item"] for entry in column_entries)
+        return result
+
+    @classmethod
+    def _format_item(cls, item):
+        """Текст пункта: подстроки отдельными строками (TAT_KEEP_SUBLINES)."""
+        lines = [line for line in item.get("lines", []) if line]
+        if not lines:
+            return ""
+        if cls._env_setting("TAT_KEEP_SUBLINES", True):
+            text = "\n".join(lines)
+        else:
+            text = " ".join(lines)
+        return cls._normalize_glyphs(text)
+
+    def _numbered_blocks(self, page, source_name):
+        """Блоки ТТ, собранные по нумерации (с bbox для превью в админке)."""
+        blocks = []
+        for item in self._collect_requirements(page):
+            text = self._format_item(item)
+            if not text:
+                continue
+            x0, y0, x1, y1 = item["bbox"]
+            blocks.append({
+                "text": text,
+                "bbox": (int(x0), int(y0), int(x1 - x0), int(y1 - y0)),
+                "source": source_name,
+            })
+        return blocks
+
+    @staticmethod
     def _normalize_block_text(value):
         text = str(value or "").replace("\r", "\n")
         text = text.replace("\xa0", " ")
@@ -368,10 +621,17 @@ class TextLayerPdfProcessor(BasePdfProcessor):
                 body = (numbered_match.group("body") or "").strip()
                 if not body:
                     continue
+                # Поле штампа «1 Материал: сталь ...» — не требование.
+                # «Материал-заменитель:» — требование, его оставляем.
+                if re.match(r"^(?:МАТЕРИАЛ(?!-)|СТАЛЬ)\b", body, re.IGNORECASE):
+                    continue
+                # Короткий пункт («1 57...65 HRC.») — требование, но «12min» из
+                # размерной надписи — нет: сохраняем только по явным маркерам.
                 short_numbered_noise = (
                     len(body) <= 18
                     and not has_requirement_keyword
                     and not re.search(r"[A-Za-zА-ЯЁ]{4,}", body)
+                    and not re.search(r"\b(?:HRC|HB|HV|ГОСТ|ОСТ|ТУ)\b", body, re.IGNORECASE)
                 )
                 if short_numbered_noise:
                     continue
@@ -393,6 +653,11 @@ class TextLayerPdfProcessor(BasePdfProcessor):
                 kept.append(candidate)
                 continue
             if re.match(r"^(?:СТАЛЬ|МАТЕРИАЛ)\b", candidate, flags=re.IGNORECASE):
+                continue
+
+            # Подпункт-перечисление: «- А-наименование ...», «- Б - номер ...»
+            if has_letters and re.match(r"^[-–—•*]\s*[А-ЯЁA-Z]", candidate):
+                kept.append(candidate)
                 continue
 
             if not (has_letters and has_numeric):
@@ -420,16 +685,46 @@ class TextLayerPdfProcessor(BasePdfProcessor):
         cleaned = TextLayerPdfProcessor._filter_requirement_lines(text)
         return bool(cleaned)
 
+    def _blocks_from_page(self, page, source_name):
+        """Прежний путь: блоки страницы через фильтр требований (fallback).
+
+        Дедупликацию делает вызывающий код: если помечать блоки здесь, они
+        будут отброшены как «уже виденные» ещё до добавления в результат.
+        """
+        blocks = []
+        for block in page.get_text('blocks'):
+            # block = (x0, y0, x1, y1, text, block_no, block_type)
+            x0, y0, x1, y1 = block[0], block[1], block[2], block[3]
+            text = self._normalize_block_text(block[4])
+            if not text:
+                continue
+            cleaned_block = self._filter_requirement_lines(text)
+            if not cleaned_block:
+                continue
+            normalized_block = re.sub(r"[ \t]+\n", "\n", cleaned_block)
+            normalized_block = re.sub(r"\n{3,}", "\n\n", normalized_block).strip()
+            if not normalized_block:
+                continue
+
+            blocks.append({
+                "text": normalized_block,
+                "bbox": (int(x0), int(y0), int(x1 - x0), int(y1 - y0)),
+                "source": source_name
+            })
+        return blocks
+
     def process(self, pdf_bytes, source_name=''):
         if fitz is None:
             raise RuntimeError('PyMuPDF (fitz) не установлен. Невозможно использовать текстовый слой.')
 
         logger.info(f"TextLayerPdfProcessor: обработка файла {source_name or 'без имени'}")
         doc = fitz.open(stream=pdf_bytes, filetype='pdf')
-        
+
         all_blocks = []
         seen = set()
         orig_w, orig_h = 1000, 1000
+        use_numbering = self._env_setting("TAT_USE_NUMBERING", True)
+        min_items = self._env_setting("TAT_MIN_ITEMS", 2)
 
         try:
             for page_idx, page in enumerate(doc):
@@ -437,46 +732,30 @@ class TextLayerPdfProcessor(BasePdfProcessor):
                 if page_idx == 0:
                     orig_w, orig_h = page.rect.width, page.rect.height
 
-                for block in page.get_text('blocks'):
-                    # block = (x0, y0, x1, y1, text, block_no, block_type)
-                    x0, y0, x1, y1 = block[0], block[1], block[2], block[3]
-                    text = self._normalize_block_text(block[4])
-                    
-                    if not text:
-                        continue
-                    cleaned_block = self._filter_requirement_lines(text)
-                    if not cleaned_block:
-                        continue
-                    normalized_block = re.sub(r"[ \t]+\n", "\n", cleaned_block)
-                    normalized_block = re.sub(r"\n{3,}", "\n\n", normalized_block).strip()
-                    if not normalized_block:
-                        continue
-                        
-                    block_key = normalized_block.lower()
+                # Пункты ТТ собираем по нумерации: блоки слоя КОМПАС дробят
+                # требования и подмешивают поля штампа. Если нумерации нет —
+                # откатываемся на прежний блочный фильтр.
+                page_blocks = self._numbered_blocks(page, source_name) if use_numbering else []
+                if len(page_blocks) < min_items:
+                    page_blocks = self._blocks_from_page(page, source_name)
+
+                for block in page_blocks:
+                    block_key = block["text"].lower()
                     if block_key in seen:
                         continue
                     seen.add(block_key)
-                    
-                    # Считаем ширину и высоту для админки
-                    w = x1 - x0
-                    h = y1 - y0
-                    
-                    all_blocks.append({
-                        "text": normalized_block,
-                        "bbox": (int(x0), int(y0), int(w), int(h)),
-                        "source": source_name
-                    })
-                    
-                    self._store_block_text(normalized_block, source_name)
+                    all_blocks.append(block)
+                    self._store_block_text(block["text"], source_name)
         finally:
             doc.close()
 
-        # Собираем общий текст
+        # Пункт и его продолжения разделяются переводами строк, без «/»:
+        # раньше каждый перенос заменялся слэшем и рвал текст требований
+        # («травлением,/углубленным», «марку/материала»).
         full_text = "\n".join([b["text"] for b in all_blocks])
-        filtered_text = re.sub(r'(?<!\.)\n', '/', full_text)
-        
+
         return {
-            'text': filtered_text,
+            'text': full_text,
             'original_width': orig_w,
             'original_height': orig_h,
             'blocks': all_blocks,

@@ -126,12 +126,18 @@ class AdminAppTests(unittest.TestCase):
         fake_processor = Mock()
         fake_processor.process.return_value = fake_result
 
-        with patch("admin_app.PdfProcessingFactory.create", return_value=fake_processor) as create_mock:
+        # append_document_lines пишет в реальный results/training_corpus.txt,
+        # поэтому в тесте его обязательно подменяем.
+        with patch("admin_app.PdfProcessingFactory.create", return_value=fake_processor) as create_mock, \
+                patch("admin_app.append_document_lines") as append_mock:
             result = asyncio.run(process_uploaded_pdf(DummyUploadFile()))
 
         self.assertEqual(result, fake_result)
         create_mock.assert_called_once()
         fake_processor.process.assert_called_once_with(b"fake-pdf-bytes", source_name="sample.pdf")
+        append_mock.assert_called_once()
+        self.assertEqual(append_mock.call_args.args[0], ["block-1"])
+        self.assertEqual(append_mock.call_args.kwargs["source_name"], "sample.pdf")
 
 
 if __name__ == "__main__":

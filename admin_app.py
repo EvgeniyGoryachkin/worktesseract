@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from fastapi.responses import FileResponse
 from corpus_export import (
     export_tokens_to_corpus, corpus_stats, get_corpus_path, export_stats, reset_export,
+    append_document_lines, clean_corpus, clear_corpus, read_corpus_lines,
 )
 try:
     import fitz
@@ -40,8 +41,17 @@ def get_admin_credentials():
 
 
 def get_token_db_path():
+    """Абсолютный путь к БД токенов.
+
+    Относительный путь из .env (results/unique_tokens.db) опасен: TokenStorage
+    считает его от текущего каталога, а corpus_export — от каталога проекта.
+    При запуске админки из другого каталога это давало разные БД, и строки
+    «возвращались» в очищенный файл корпуса.
+    """
     _reload_env()
-    return os.getenv("TOKEN_DB_PATH", str(BASE_DIR / "results" / "unique_tokens.db"))
+    raw = os.getenv("TOKEN_DB_PATH", str(BASE_DIR / "results" / "unique_tokens.db"))
+    path = FilePath(str(raw)).expanduser()
+    return str(path if path.is_absolute() else (BASE_DIR / path))
 
 
 def get_unique_token_stats(db_path=None):
@@ -183,6 +193,19 @@ def render_pdf_preview(pdf_bytes: bytes, blocks: list | None = None) -> str:
         return ""
 
 
+def _result_lines(result: dict | None) -> list:
+    """Строки распознанного документа: из блоков, иначе из общего текста."""
+    if not isinstance(result, dict):
+        return []
+    lines = []
+    for block in result.get("blocks") or []:
+        text = block.get("text") if isinstance(block, dict) else str(block)
+        lines.extend(str(text or "").split("\n"))
+    if not lines and result.get("text"):
+        lines = str(result["text"]).split("\n")
+    return lines
+
+
 def _preview_blocks(result: dict | None) -> list:
     if not isinstance(result, dict):
         return []
@@ -229,7 +252,9 @@ async def process_uploaded_pdf(file_storage):
     result = processor.process(pdf_bytes, source_name=filename)
     if str(os.getenv("CORPUS_AUTO_EXPORT", "1")).strip().lower() not in {"0", "false", "no", "off"}:
         try:
-            result["corpus_export"] = export_tokens_to_corpus(db_path=get_token_db_path())
+            # В корпус идут строки ТОЛЬКО этого чертежа, а не вся очередь из БД.
+            result["corpus_export"] = append_document_lines(
+                _result_lines(result), source_name=filename, db_path=get_token_db_path())
         except Exception as exc:
             result["corpus_export"] = {"error": str(exc)}
     preview_data_url = render_pdf_preview(pdf_bytes, _preview_blocks(result))
@@ -243,6 +268,8 @@ def build_corpus_card_html(corpus: dict | None = None, message: str | None = Non
     exports = exports or {}
     path = escape(str(corpus.get("path") or "—"))
     lines = int(corpus.get("lines") or 0)
+    duplicates = int(corpus.get("duplicates") or 0)
+    junk = int(corpus.get("junk") or 0)
     modified = escape(str(corpus.get("modified") or "—"))
     pending = int(exports.get("pending") or 0)
     exported = int(exports.get("exported") or 0)
@@ -255,6 +282,9 @@ def build_corpus_card_html(corpus: dict | None = None, message: str | None = Non
         <h3>Корпус для дообучения Tesseract</h3>
         <p style="margin:4px 0;"><code>{path}</code></p>
         <p style="margin:4px 0;">в буфере строк: <strong>{lines}</strong>, изменён: {modified}</p>
+        <p style="margin:4px 0;">
+            дублей: <strong>{duplicates}</strong> · мусорных строк: <strong>{junk}</strong>
+        </p>
         <p style="margin:4px 0;">
             ожидают выгрузки: <strong>{pending}</strong> ·
             уже в обучении: {exported} (из них отфильтровано {filtered}) ·
@@ -277,7 +307,42 @@ def build_corpus_card_html(corpus: dict | None = None, message: str | None = Non
                 Выгрузить из БД
             </button>
             <a href="/corpus/download">Скачать txt</a>
+            <a href="/corpus/view">Посмотреть содержимое</a>
         </form>
+        <form method="post" action="/corpus/clear" style="margin-top:14px;padding-top:14px;
+              border-top:1px solid #e2e8f0;display:flex;gap:12px;align-items:center;flex-wrap:wrap;"
+              onsubmit="return confirm('Очистить файл корпуса? Строки будут удалены из файла обучения.');">
+            <input type="hidden" name="confirm" value="yes">
+            <label style="display:flex;gap:6px;align-items:center;font-size:13px;">
+                <input type="checkbox" name="archive" value="1" checked> сохранить копию в архив
+            </label>
+            <button type="submit" style="padding:10px 18px;background:#b91c1c;color:white;border:none;border-radius:8px;cursor:pointer;font-weight:bold;">
+                Очистить файл корпуса
+            </button>
+        </form>
+        <details style="margin-top:12px;">
+            <summary style="cursor:pointer;font-size:13px;color:#475569;">
+                Дополнительно: чистка мусора (дубли, обрывки, пустые строки)
+            </summary>
+            <form method="post" action="/corpus/clean"
+                  style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:10px;">
+                <label style="display:flex;gap:6px;align-items:center;font-size:13px;">
+                    <input type="checkbox" name="dedupe" value="1" checked> убрать дубли
+                </label>
+                <label style="display:flex;gap:6px;align-items:center;font-size:13px;">
+                    <input type="checkbox" name="merge" value="1"> склеивать обрывки
+                </label>
+                <label style="display:flex;gap:6px;align-items:center;font-size:13px;">
+                    <input type="checkbox" name="archive" value="1" checked> архив перед изменением
+                </label>
+                <label style="display:flex;gap:6px;align-items:center;font-size:13px;">
+                    <input type="checkbox" name="dry_run" value="1"> только предпросмотр
+                </label>
+                <button type="submit" style="padding:9px 16px;background:#0f766e;color:white;border:none;border-radius:8px;cursor:pointer;">
+                    Почистить корпус
+                </button>
+            </form>
+        </details>
         <form method="post" action="/corpus/reset" style="margin-top:10px;"
               onsubmit="return confirm('Снять метки со всех строк? Они снова попадут в выгрузку.');">
             <input type="hidden" name="confirm" value="yes">
@@ -288,6 +353,78 @@ def build_corpus_card_html(corpus: dict | None = None, message: str | None = Non
         {msg_html}
     </div>
     """
+
+def render_corpus_view_page(corpus: dict | None = None, lines: list[str] | None = None,
+                            limit: int = 2000) -> HTMLResponse:
+    """Страница просмотра файла корпуса: читать и очищать без доступа к диску."""
+    corpus = corpus or {}
+    lines = lines or []
+    path = escape(str(corpus.get("path") or "—"))
+    total = len(lines)
+    shown = lines if limit <= 0 else lines[:limit]
+    if shown:
+        body = "\n".join(f"{index + 1:>4}  {escape(line)}"
+                          for index, line in enumerate(shown))
+    else:
+        body = "Файл пуст."
+    truncated = ""
+    if len(shown) < total:
+        truncated = (f'<p style="color:#b45309;font-size:13px;">Показаны первые {len(shown)} '
+                     f'из {total} строк. <a href="/corpus/view?limit=0">Показать все</a></p>')
+    return HTMLResponse(
+        f"""
+        <html lang="ru">
+        <head>
+            <meta charset="utf-8">
+            <title>Корпус обучения</title>
+            <style>
+                body {{ font-family: Arial, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; }}
+                .topbar {{ display: flex; justify-content: space-between; align-items: center; background: #0f172a; color: white; padding: 16px 24px; }}
+                .nav a {{ color: white; text-decoration: none; margin-right: 16px; }}
+                .wrap {{ max-width: 1100px; margin: 32px auto; padding: 0 20px; }}
+                .card {{ background: white; border: 1px solid #e2e8f0; border-radius: 12px; padding: 18px; margin-bottom: 20px; }}
+                pre {{ background: #0f172a; color: #e2e8f0; padding: 16px; border-radius: 10px; overflow: auto; max-height: 65vh; font-size: 13px; line-height: 1.5; }}
+                button {{ border: none; border-radius: 8px; cursor: pointer; }}
+            </style>
+        </head>
+        <body>
+            <div class="topbar">
+                <div><strong>Корпус обучения</strong></div>
+                <div class="nav">
+                    <a href="/dashboard">Статистика</a>
+                    <a href="/corpus/download">Скачать txt</a>
+                    <a href="/logout">Выход</a>
+                </div>
+            </div>
+            <div class="wrap">
+                <div class="card">
+                    <p style="margin:0 0 6px;"><code>{path}</code></p>
+                    <p style="margin:0;font-size:13px;color:#475569;">
+                        строк: <strong>{total}</strong> ·
+                        дублей: {int(corpus.get("duplicates") or 0)} ·
+                        мусорных: {int(corpus.get("junk") or 0)} ·
+                        изменён: {escape(str(corpus.get("modified") or "—"))}
+                    </p>
+                    <form method="post" action="/corpus/clear" style="margin-top:14px;display:flex;gap:12px;
+                          align-items:center;flex-wrap:wrap;"
+                          onsubmit="return confirm('Очистить файл корпуса? Строки будут удалены из файла обучения.');">
+                        <input type="hidden" name="confirm" value="yes">
+                        <label style="display:flex;gap:6px;align-items:center;font-size:13px;">
+                            <input type="checkbox" name="archive" value="1" checked> сохранить копию в архив
+                        </label>
+                        <button type="submit" style="padding:10px 18px;background:#b91c1c;color:white;font-weight:bold;">
+                            Очистить файл корпуса
+                        </button>
+                    </form>
+                </div>
+                {truncated}
+                <pre>{body}</pre>
+            </div>
+        </body>
+        </html>
+        """
+    )
+
 
 app = FastAPI(title="Teach Tesseract Admin")
 app.add_middleware(SessionMiddleware, secret_key=os.getenv("ADMIN_SECRET_KEY", "teach-tesseract-admin-secret"))
@@ -595,7 +732,69 @@ async def corpus_reset_view(request: Request, confirm: str = Form(default="")):
     if confirm != "yes":
         return RedirectResponse(url="/dashboard?msg=Сброс+отменён", status_code=303)
     count = reset_export(get_token_db_path())
-    return RedirectResponse(url=f"/dashboard?msg={quote(f'Снято меток: {count}')}", status_code=303)
+    message = f"Снято меток: {count}"
+    return RedirectResponse(url=f"/dashboard?msg={quote(message)}", status_code=303)
+
+@app.post("/corpus/clean")
+async def corpus_clean_view(request: Request, dedupe: str | None = Form(default=None),
+                            merge: str | None = Form(default=None),
+                            archive: str | None = Form(default=None),
+                            dry_run: str | None = Form(default=None)):
+    """Чистка корпуса: мусор, короткие обрывки, дубли (с архивом и предпросмотром)."""
+    if not is_logged_in(request):
+        return RedirectResponse(url="/login")
+    try:
+        info = clean_corpus(dedupe=dedupe is not None, merge_fragments=merge is not None,
+                            archive=archive is not None, dry_run=dry_run is not None)
+        if not info.get("exists"):
+            message = "Корпус ещё не создан — чистить нечего"
+        elif dry_run is not None:
+            message = (f"Предпросмотр: строк {info['before']} → {info['after']}, "
+                       f"удалено {info['removed_total']}, склеено {info['merged']}, "
+                       f"дублей {info['duplicates']}")
+        elif not info.get("changed"):
+            message = f"Корпус уже чистый: строк {info['after']}"
+        else:
+            message = (f"Корпус почищен: строк {info['before']} → {info['after']}, "
+                       f"удалено {info['removed_total']}, склеено {info['merged']}, "
+                       f"дублей {info['duplicates']}")
+            if info.get("archive"):
+                message += f", архив: {FilePath(info['archive']).name}"
+    except Exception as exc:
+        message = f"Ошибка очистки: {exc}"
+    return RedirectResponse(url=f"/dashboard?msg={quote(message)}", status_code=303)
+
+
+@app.post("/corpus/clear")
+async def corpus_clear_view(request: Request, confirm: str = Form(default=""),
+                            archive: str | None = Form(default=None)):
+    """Очистка файла корпуса: строки возвращаются при следующем распознавании."""
+    if not is_logged_in(request):
+        return RedirectResponse(url="/login")
+    if confirm != "yes":
+        return RedirectResponse(url=f"/dashboard?msg={quote('Очистка отменена')}", status_code=303)
+    try:
+        result = clear_corpus(archive=archive is not None)
+        if result.get("cleared"):
+            message = f"Файл корпуса очищен: удалено строк {result['lines']}"
+            if result.get("archive"):
+                message += f", копия: {FilePath(result['archive']).name}"
+            else:
+                message += " (без архива)"
+        else:
+            message = "Файл корпуса уже пуст"
+    except Exception as exc:
+        message = f"Ошибка очистки: {exc}"
+    return RedirectResponse(url=f"/dashboard?msg={quote(message)}", status_code=303)
+
+
+@app.get("/corpus/view", response_class=HTMLResponse)
+async def corpus_view(request: Request, limit: int = 2000):
+    """Просмотр содержимого файла корпуса без открытия файла на диске."""
+    if not is_logged_in(request):
+        return RedirectResponse(url="/login")
+    return render_corpus_view_page(corpus_stats(), read_corpus_lines(get_corpus_path()), limit)
+
 
 @app.get("/api/corpus/stats")
 async def api_corpus_stats(request: Request):
@@ -612,6 +811,26 @@ async def api_corpus_export(request: Request, mode: str = "pending", mark: bool 
         raise HTTPException(status_code=401, detail="login or token required")
     return export_tokens_to_corpus(db_path=get_token_db_path(), mode=mode,
                                    mark=mark, exclude_ocr=not include_ocr)
+
+@app.post("/api/corpus/clean")
+async def api_corpus_clean(request: Request, dedupe: bool = True, merge: bool = False,
+                           archive: bool = True, dry_run: bool = False, token: str | None = None):
+    api_token = os.getenv("CORPUS_API_TOKEN", "")
+    if not (is_logged_in(request) or (api_token and token == api_token)):
+        raise HTTPException(status_code=401, detail="login or token required")
+    return clean_corpus(dedupe=dedupe, merge_fragments=merge, archive=archive, dry_run=dry_run)
+
+
+@app.post("/api/corpus/clear")
+async def api_corpus_clear(request: Request, confirm: bool = False, archive: bool = True,
+                           token: str | None = None):
+    api_token = os.getenv("CORPUS_API_TOKEN", "")
+    if not (is_logged_in(request) or (api_token and token == api_token)):
+        raise HTTPException(status_code=401, detail="login or token required")
+    if not confirm:
+        raise HTTPException(status_code=400, detail="confirm=true required")
+    return clear_corpus(archive=archive)
+
 
 if __name__ == "__main__":
     import uvicorn

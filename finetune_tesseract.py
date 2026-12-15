@@ -178,6 +178,86 @@ def wrap_line(line: str, max_len: int) -> list[str]:
 
 
 # --------------------------------------------------------------------------------------
+# Алфавит модели
+# --------------------------------------------------------------------------------------
+# `lstmtraining --stop_training` не умеет конвертировать алфавит: если обучающие
+# строки содержат символы вне базовой модели, он падает с «Code range changed…»
+# и не создаёт сеть (на выходе остаётся proto-model ~12 КБ без компонента lstm).
+# Поэтому в обучение пускаем только символы из базового unicharset.
+MIN_MODEL_BYTES = 1_000_000
+
+
+def load_unicharset_chars(path) -> set[str]:
+    """Символы из .unicharset (первая строка — их количество)."""
+    if not path:
+        return set()
+    path = Path(path)
+    if not path.is_file():
+        return set()
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    try:
+        size = int(lines[0].strip())
+    except (IndexError, ValueError):
+        return set()
+    chars = set()
+    for line in lines[1:size + 1]:
+        parts = line.split()
+        if parts:
+            chars.add(parts[0])
+    return chars
+
+
+def filter_text_lines(lines, charset, keep_space=True):
+    """Оставляет строки, все символы которых есть в алфавите модели.
+
+    Возвращает (kept, dropped, bad_chars). Символы вне алфавита в обучение не
+    попадают: иначе charset меняется и --stop_training не может сохранить модель.
+    """
+    allowed = set(charset or ())
+    if keep_space:
+        allowed.add(" ")
+    kept, dropped, bad = [], 0, set()
+    for line in lines or []:
+        extra = set(str(line)) - allowed
+        if extra:
+            dropped += 1
+            bad |= extra
+            continue
+        kept.append(line)
+    return kept, dropped, bad
+
+
+def traineddata_components(path) -> set[str]:
+    """Компоненты контейнера .traineddata (через combine_tessdata -d)."""
+    tool = shutil.which("combine_tessdata")
+    path = Path(path) if path else None
+    if not tool or path is None or not path.is_file():
+        return set()
+    try:
+        result = subprocess.run([tool, "-d", str(path)], capture_output=True,
+                                text=True, timeout=120)
+    except Exception:
+        return set()
+    names = set()
+    listing = (result.stdout or "") + (result.stderr or "")
+    for line in listing.splitlines():
+        match = re.match(r"^\s*\d+:([A-Za-z0-9_-]+):", line)
+        if match:
+            names.add(match.group(1))
+    return names
+
+
+def has_lstm_network(path) -> bool:
+    """Есть ли в .traineddata сама сеть (а не только unicharset/recoder)."""
+    path = Path(path) if path else None
+    if path is None or not path.is_file() or path.stat().st_size < MIN_MODEL_BYTES:
+        return False
+    if not shutil.which("combine_tessdata"):
+        return True          # утилиты нет — доверяем размеру
+    return "lstm" in traineddata_components(path)
+
+
+# --------------------------------------------------------------------------------------
 # Источники текста
 # --------------------------------------------------------------------------------------
 def txt_lines(path: Path):
@@ -454,6 +534,17 @@ def stage_collect(cfg: Config, args) -> dict:
         prepared.extend(wrap_line(line, args.max_len))
     prepared = list(dict.fromkeys(prepared))
 
+    charset = load_unicharset_chars(cfg.unicharset)
+    dropped_chars: set[str] = set()
+    dropped_lines = 0
+    if charset and not getattr(args, "no_charset_filter", False):
+        prepared, dropped_lines, dropped_chars = filter_text_lines(prepared, charset)
+        if dropped_lines:
+            logger.warning(
+                "Отброшено %d строк: символы вне алфавита модели (%s). "
+                "Смена алфавита ломает --stop_training.",
+                dropped_lines, " ".join(sorted(dropped_chars))[:120])
+
     original = cfg.training_text.read_text(encoding="utf-8", errors="replace") if cfg.training_text.is_file() else ""
     existing = {normalize_line(line) for line in original.splitlines()}
     added = [line for line in prepared if args.no_dedupe or line not in existing]
@@ -489,7 +580,9 @@ def stage_collect(cfg: Config, args) -> dict:
 
     logger.info("Дописано строк: %d (кандидатов %d, дедуп=%s)", len(added), len(prepared), not args.no_dedupe)
     return {"added": len(added), "candidates": len(prepared), "sources": sources,
-            "new_chars": new_chars, "backup": str(backup_path) if backup_path else None}
+            "new_chars": new_chars, "backup": str(backup_path) if backup_path else None,
+            "charset_dropped_lines": dropped_lines,
+            "charset_dropped_chars": "".join(sorted(dropped_chars))}
 
 
 # --------------------------------------------------------------------------------------
@@ -613,9 +706,27 @@ def stage_split(cfg: Config, args) -> dict:
     cwd = Path(args.split_cwd).expanduser().resolve() if args.split_cwd else default_cwd
     started = time.time()
 
+    # Готовим текст для генератора: только символы базового алфавита.
+    source_txt = Path(args.corpus_txt).expanduser()
+    if not source_txt.is_file():
+        logger.warning("нет txt-корпуса %s — беру langdata %s", source_txt, cfg.training_text)
+        source_txt = cfg.training_text
+    split_text = source_txt
+    charset = load_unicharset_chars(cfg.unicharset)
+    if charset and not getattr(args, "no_charset_filter", False):
+        raw_lines = source_txt.read_text(encoding="utf-8", errors="replace").splitlines()
+        kept, dropped, bad = filter_text_lines(raw_lines, charset)
+        cfg.log_dir.mkdir(parents=True, exist_ok=True)
+        split_text = cfg.log_dir / f"split_text_{cfg.run_ts}.txt"
+        nl = chr(10)
+        split_text.write_text(nl.join(kept) + (nl if kept else ""), encoding="utf-8")
+        logger.info("Текст для split: %d из %d строк (отброшено %d, символы: %s)",
+                    len(kept), len(raw_lines), dropped,
+                    " ".join(sorted(bad))[:120] or "—")
+
     cmd = [sys.executable, str(cfg.split_script)]
     auto = {
-        "--training-text": str(cfg.training_text),
+        "--training-text": str(split_text),
         "--output-dir": str(cfg.gt_dir),
         "--model-name": cfg.model_name,
         "--unicharset": str(cfg.unicharset) if cfg.unicharset else None,
@@ -669,7 +780,41 @@ def stage_split(cfg: Config, args) -> dict:
 # --------------------------------------------------------------------------------------
 # ЭТАП 4: make training
 # --------------------------------------------------------------------------------------
+def check_gt_charset(cfg: Config, args) -> None:
+    """Страховка перед make: в GT не должно быть символов вне алфавита модели.
+
+    Иначе merge_unicharsets расширит unicharset и `--stop_training` упадёт с
+    «Code range changed» — на выходе снова proto-shell вместо модели.
+    """
+    if getattr(args, "no_charset_filter", False):
+        return
+    charset = load_unicharset_chars(cfg.unicharset)
+    if not charset or not cfg.gt_dir.is_dir():
+        return
+    bad_files = 0
+    bad_chars: set[str] = set()
+    for gt in cfg.gt_dir.glob("*.gt.txt"):
+        extra = set(gt.read_text(encoding="utf-8", errors="replace")) - charset
+        extra -= {" ", chr(10), chr(13), chr(9)}
+        if extra:
+            bad_files += 1
+            bad_chars |= extra
+            if bad_files >= 25:      #_хватит для диагностики, не тормозим на тысячах файлов
+                break
+    if not bad_files:
+        return
+    message = (f"в ground-truth не менее {bad_files} файлов с символами вне алфавита модели "
+               f"({''.join(sorted(bad_chars))[:80]}): merge_unicharsets расширит алфавит "
+               f"и --stop_training не сохранит модель. Перегенерируй GT (этапы clean и split) "
+               f"или запусти с --no-charset-filter, если обучаешь свой алфавит.")
+    if getattr(args, "dry_run", False):
+        logger.warning("[dry-run] %s", message)
+        return
+    raise RuntimeError(message)
+
+
 def stage_train(cfg: Config, args) -> dict:
+    check_gt_charset(cfg, args)
     try:
         tessdata_arg = os.path.relpath(cfg.tessdata_dir, cfg.tesstrain_dir)
     except ValueError:
@@ -699,6 +844,12 @@ def stage_train(cfg: Config, args) -> dict:
 # ЭТАП 5: install
 # --------------------------------------------------------------------------------------
 def find_traineddata(cfg: Config) -> Path | None:
+    """Самая свежая модель, в которой есть сеть (компонент lstm).
+
+    В каталоге модели tesstrain рядом лежит proto-model: та же unicharset, но
+    БЕЗ сети (~12 КБ). Раньше выбирался самый новый файл, и вместо обученной
+    модели устанавливалась эта заготовка — поэтому rus_gost «весил» 12 КБ.
+    """
     candidates = [
         cfg.tesstrain_dir / "data" / f"{cfg.model_name}.traineddata",
         cfg.output_dir / f"{cfg.model_name}.traineddata",
@@ -706,7 +857,12 @@ def find_traineddata(cfg: Config) -> Path | None:
     ]
     candidates += sorted((cfg.tesstrain_dir / "data").glob(f"**/{cfg.model_name}.traineddata"))
     existing = [p for p in candidates if p.is_file()]
-    return max(existing, key=lambda p: p.stat().st_mtime) if existing else None
+    usable = [p for p in existing if has_lstm_network(p)]
+    skipped = [p for p in existing if p not in usable]
+    if skipped:
+        logger.warning("Пропущены traineddata без сети lstm: %s",
+                       ", ".join(f"{p.name} ({p.stat().st_size} Б)" for p in skipped[:5]))
+    return max(usable, key=lambda p: p.stat().st_mtime) if usable else None
 
 
 def stage_install(cfg: Config, args) -> dict:
@@ -716,9 +872,15 @@ def stage_install(cfg: Config, args) -> dict:
 
     source = find_traineddata(cfg)
     if source is None:
-        raise RuntimeError(f"Не найден {cfg.model_name}.traineddata в {cfg.tesstrain_dir / 'data'}")
-    if source.stat().st_size < 1024:
-        raise RuntimeError(f"Подозрительно маленький traineddata: {source}")
+        raise RuntimeError(
+            f"Не найден полноценный {cfg.model_name}.traineddata с компонентом lstm "
+            f"в {cfg.tesstrain_dir / 'data'}. Обычно это значит, что `lstmtraining "
+            f"--stop_training` не сохранил модель: сменился алфавит (см. предупреждения "
+            f"о символах вне алфавита и лог train_*.log).")
+    if not has_lstm_network(source):
+        raise RuntimeError(
+            f"{source} ({source.stat().st_size} Б) не содержит сеть lstm — "
+            f"это proto-model, а не обученная модель. Установка отменена.")
 
     target = cfg.tessdata_dir / f"{cfg.model_name}.traineddata"
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -746,7 +908,8 @@ def stage_install(cfg: Config, args) -> dict:
 
     return {"installed": str(target), "source": str(source),
             "backup": str(backup) if backup else None,
-            "size_mb": round(target.stat().st_size / 1e6, 2)}
+            "size_mb": round(target.stat().st_size / 1e6, 2),
+            "components": sorted(traineddata_components(target))}
 
 
 # --------------------------------------------------------------------------------------
@@ -779,6 +942,8 @@ def parse_args(argv=None):
     text.add_argument("--limit", type=int, default=0)
     text.add_argument("--repeat", type=int, default=1)
     text.add_argument("--no-dedupe", action="store_true")
+    text.add_argument("--no-charset-filter", action="store_true",
+                      help="не фильтровать символы вне алфавита модели (ломает --stop_training)")
 
     run = parser.add_argument_group("запуск")
     run.add_argument("--split-script", default=None)

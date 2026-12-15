@@ -17,7 +17,11 @@ corpus_export.py — выгрузка НОВЫХ строк из TokenStorage в
     python corpus_export.py --stats
     python corpus_export.py --mode pending --dry-run
     python corpus_export.py --mode pending
-    python corpus_export.py --archive-clear --batch 20261118_030000
+    python corpus_export.py --clear                    # очистить файл (с архивом)
+    python corpus_export.py --clear --no-archive       # очистить безвозвратно
+    python corpus_export.py --clear --keep-pending     # не помечать строки в БД
+    python corpus_export.py --clean --dry-run          # что будет вычищено (мусор)
+    python corpus_export.py --clean                    # почистить мусор + архив
     python corpus_export.py --reset-batch 20261118_030000
     python corpus_export.py --reset-all
 """
@@ -86,6 +90,171 @@ def read_corpus_lines(path: Path) -> list[str]:
         return []
     return [normalize_line(line) for line in
             path.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
+
+
+# --------------------------------------------------------------------------------------
+# Очистка корпуса
+# --------------------------------------------------------------------------------------
+# Символы, которые допустимы в строке требований помимо букв и цифр.
+_ALLOWED_PUNCT = set(" .,:;()/-—–«»№°%*+±\"'=<>~")
+# Обрывок пункта: начинается со строчной буквы («бирке.») или с допуска
+# («-0,5 " нанести …») — это хвост предыдущей строки, а не новый пункт.
+_CONTINUATION_RE = re.compile(r"^(?:[а-яёa-z]|-\s*\d)")
+# Предыдущая строка закончена — склеивать с ней обрывок нельзя, только удалять.
+_FINISHED_RE = re.compile(r"[.:;]$")
+# Обрывок размера/допуска («-0,5 " нанести …») — всегда мусор.
+_TOLERANCE_RE = re.compile(r"^-\s*\d")
+# Обрывок короче этого порога самостоятельной ценности не имеет.
+FRAGMENT_MIN_KEEP = 25
+
+
+def _corpus_limits(min_len=None, max_len=None) -> tuple[int, int]:
+    """Границы длины строки: аргумент → env → значение по умолчанию."""
+    def _env_int(name, default):
+        try:
+            return int(str(os.getenv(name, "") or default))
+        except (TypeError, ValueError):
+            return default
+
+    if min_len is None:
+        min_len = _env_int("TRAINING_CORPUS_MIN_LEN", 3)
+    if max_len is None:
+        max_len = _env_int("TRAINING_CORPUS_MAX_LEN", 300)
+    return int(min_len), int(max_len)
+
+
+def line_issue(line, min_len=3, max_len=300):
+    """Причина, по которой строку не стоит держать в корпусе, или None.
+
+    Коды: empty | short | long | junk. Обрывки пунктов («бирке.») ловятся
+    отдельно в clean_corpus — им нужен предыдущий контекст.
+    """
+    text = normalize_line(line)
+    if not text:
+        return "empty"
+    if len(text) < min_len:
+        return "short"
+    if max_len and len(text) > max_len:
+        return "long"
+    if not any(ch.isalnum() for ch in text):
+        return "junk"
+    meaningful = sum(1 for ch in text if ch.isalnum() or ch in _ALLOWED_PUNCT)
+    if meaningful / len(text) < 0.7:
+        return "junk"
+    return None
+
+
+def _archive_corpus(corpus: Path, batch: str):
+    """Копирует корпус (и .sources.jsonl) в corpus_archive, не меняя оригинал."""
+    if not corpus.is_file() or corpus.stat().st_size == 0:
+        return None
+    archive_dir = corpus.parent / "corpus_archive"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    # Две очистки в одну секунду не должны перезаписывать архив друг друга.
+    archive = archive_dir / f"{corpus.stem}_{batch}{corpus.suffix}"
+    counter = 1
+    while archive.exists():
+        archive = archive_dir / f"{corpus.stem}_{batch}_{counter}{corpus.suffix}"
+        counter += 1
+    shutil.copy2(corpus, archive)
+    meta = corpus.with_suffix(".sources.jsonl")
+    if meta.is_file() and meta.stat().st_size > 0:
+        shutil.copy2(meta, archive_dir / f"{archive.stem}.sources.jsonl")
+    return str(archive)
+
+
+def classify_corpus_lines(raw_lines, min_len=3, max_len=300, merge_fragments=False):
+    """Классифицирует строки корпуса: (оставленные, счётчики удалённых, склеено).
+
+    Используется и очисткой, и статистикой в админке — чтобы «мусорных строк»
+    в карточке совпадало с тем, что реально удалит кнопка.
+    """
+    cleaned, removed, merged = [], {}, 0
+    for raw in raw_lines:
+        text = normalize_line(raw)
+        issue = line_issue(text, min_len=min_len, max_len=max_len)
+        if issue:
+            removed[issue] = removed.get(issue, 0) + 1
+            continue
+        if _CONTINUATION_RE.match(text):
+            # Склеиваем только с незаконченной строкой: иначе это обрывок
+            # пункта из другого места документа.
+            if merge_fragments and cleaned and not _FINISHED_RE.search(cleaned[-1]):
+                cleaned[-1] = f"{cleaned[-1]} {text}".strip()
+                merged += 1
+            elif _TOLERANCE_RE.match(text) or len(text) < FRAGMENT_MIN_KEEP:
+                # «бирке.», «-0,5 " нанести …» — обрывок без самостоятельного
+                # смысла, для обучения бесполезен.
+                removed["fragment"] = removed.get("fragment", 0) + 1
+            else:
+                # Длинный обрывок — нормальный технический текст, оставляем.
+                cleaned.append(text)
+            continue
+        cleaned.append(text)
+    return cleaned, removed, merged
+
+
+def clean_corpus(corpus_path=None, min_len=None, max_len=None, dedupe=True,
+                 merge_fragments=False, archive=True, dry_run=False, batch=None) -> dict:
+    """Чистка training_corpus.txt: мусор, обрывки пунктов, дубли.
+
+    Шаги:
+      1. нормализация строк (пробелы, управляющие символы);
+      2. удаление пустых/коротких/длинных/мусорных строк;
+      3. обрывки пунктов: короткие («бирке.») и допусковые («-0,5 " …»)
+         удаляются; длинные остаются как самостоятельный текст;
+         merge_fragments=True дополнительно дописывает их к предыдущей строке;
+      4. удаление дублей (без учёта регистра) с сохранением порядка;
+      5. архив оригинала и запись результата.
+
+    dry_run=True только считает, файл не трогает.
+    """
+    _load_env()
+    corpus = get_corpus_path(corpus_path)
+    min_len, max_len = _corpus_limits(min_len, max_len)
+    batch = batch or datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    info = {
+        "corpus": str(corpus), "exists": corpus.is_file(), "batch": batch,
+        "before": 0, "after": 0, "removed": {}, "removed_total": 0,
+        "merged": 0, "duplicates": 0, "archive": None,
+        "dry_run": bool(dry_run), "changed": False,
+    }
+    if not corpus.is_file():
+        return info
+
+    raw_lines = corpus.read_text(encoding="utf-8", errors="replace").splitlines()
+    info["before"] = len(raw_lines)
+
+    cleaned, removed, merged = classify_corpus_lines(
+        raw_lines, min_len=min_len, max_len=max_len, merge_fragments=merge_fragments)
+    info["merged"] = merged
+
+    if dedupe:
+        seen, unique = set(), []
+        for line in cleaned:
+            key = line.lower()
+            if key in seen:
+                info["duplicates"] += 1
+                continue
+            seen.add(key)
+            unique.append(line)
+        cleaned = unique
+
+    info["removed"] = removed
+    info["removed_total"] = sum(removed.values())
+    info["after"] = len(cleaned)
+    info["changed"] = bool(info["removed_total"] or info["merged"] or info["duplicates"])
+
+    if dry_run or not info["changed"]:
+        return info
+
+    if archive:
+        info["archive"] = _archive_corpus(corpus, batch)
+    corpus.parent.mkdir(parents=True, exist_ok=True)
+    corpus.write_text("\n".join(cleaned) + ("\n" if cleaned else ""),
+                      encoding="utf-8", newline="\n")
+    return info
 
 
 # --------------------------------------------------------------------------------------
@@ -182,6 +351,11 @@ def mark_exported(db_path: Path, tokens: list[str], batch: str) -> int:
 
 
 def reset_export(db_path=None, batch=None, only_filtered=False) -> int:
+    """Снимает метки выгрузки, чтобы строки снова попали в ручную выгрузку из БД.
+
+    На авто-добавление строк распознанных чертежей это не влияет: корпус
+    наполняется по документам (`append_document_lines`).
+    """
     db = get_db_path(db_path)
     if not db.is_file():
         return 0
@@ -235,13 +409,19 @@ def export_stats(db_path=None) -> dict:
 
 
 def corpus_stats(corpus_path=None) -> dict:
+    """Статистика корпуса: строки, дубли, мусор (для карточки в админке)."""
     path = get_corpus_path(corpus_path)
     lines = read_corpus_lines(path)
+    min_len, max_len = _corpus_limits()
+    _, removed, _ = classify_corpus_lines(lines, min_len=min_len, max_len=max_len)
+    junk = sum(removed.values())
     return {
         "path": str(path),
         "exists": path.is_file(),
         "lines": len(lines),
         "unique": len(set(lines)),
+        "duplicates": len(lines) - len(set(lines)),
+        "junk": junk,
         "size_kb": round(path.stat().st_size / 1024, 1) if path.is_file() else 0,
         "modified": datetime.fromtimestamp(path.stat().st_mtime).isoformat(timespec="seconds")
         if path.is_file() else None,
@@ -251,12 +431,15 @@ def corpus_stats(corpus_path=None) -> dict:
 # --------------------------------------------------------------------------------------
 # Выгрузка
 # --------------------------------------------------------------------------------------
-def _write_meta(corpus: Path, lines: list[str], batch: str):
+def _write_meta(corpus: Path, lines: list[str], batch: str, source: str = ""):
     meta = corpus.with_suffix(".sources.jsonl")
     now = datetime.now().isoformat(timespec="seconds")
     with meta.open("a", encoding="utf-8", newline="\n") as handle:
         for line in lines:
-            handle.write(json.dumps({"line": line, "batch": batch, "at": now}, ensure_ascii=False) + "\n")
+            item = {"line": line, "batch": batch, "at": now}
+            if source:
+                item["source"] = source
+            handle.write(json.dumps(item, ensure_ascii=False) + "\n")
 
 
 def export_tokens_to_corpus(db_path=None, corpus_path=None, mode="pending", exclude_ocr=True,
@@ -341,26 +524,112 @@ def export_tokens_to_corpus(db_path=None, corpus_path=None, mode="pending", excl
     return info
 
 
-def archive_and_clear(corpus_path=None, batch=None) -> dict:
-    """Вызывать ТОЛЬКО после успешного обучения: строки уже в rus.training_text."""
+def append_document_lines(lines, source_name="", corpus_path=None, db_path=None,
+                          min_len=None, max_len=None, mark=True) -> dict:
+    """Добавляет в корпус строки ТОЛЬКО ЧТО распознанного документа.
+
+    Корпус — это буфер строк, добавленных распознаванием чертежей. В файл
+    попадают именно строки этого документа (с дедупом по текущему
+    содержимому), поэтому очистка файла ничего не блокирует: распознали
+    чертёж — его строки снова окажутся в файле.
+
+    mark=True помечает соответствующие токены в БД выгруженными, чтобы
+    счётчик «ожидают выгрузки» не рос.
+    """
+    _load_env()
+    corpus = get_corpus_path(corpus_path)
+    min_len, max_len = _corpus_limits(min_len, max_len)
+    batch = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    prepared, removed = [], {}
+    for raw in lines or []:
+        text_block = str(raw or "").replace("\r\n", "\n").replace("\r", "\n")
+        for part in text_block.split("\n"):
+            text = normalize_line(part)
+            if not text:
+                continue
+            issue = line_issue(text, min_len=min_len, max_len=max_len)
+            if issue:
+                removed[issue] = removed.get(issue, 0) + 1
+                continue
+            prepared.append(text)
+
+    existing = read_corpus_lines(corpus)
+    existing_set = set(existing)
+    added, seen = [], set()
+    for line in prepared:
+        if line in existing_set or line in seen:
+            continue
+        seen.add(line)
+        added.append(line)
+
+    info = {
+        "corpus": str(corpus), "source": source_name, "batch": batch,
+        "found": len(prepared), "added": len(added),
+        "duplicates": len(prepared) - len(added),
+        "removed": removed, "removed_total": sum(removed.values()),
+        "marked": 0,
+    }
+    if not added:
+        return info
+
+    corpus.parent.mkdir(parents=True, exist_ok=True)
+    need_nl = corpus.is_file() and corpus.stat().st_size > 0
+    if need_nl:
+        with corpus.open("rb") as handle:
+            handle.seek(-1, os.SEEK_END)
+            need_nl = handle.read(1) not in (b"\n", b"\r")
+    with corpus.open("a", encoding="utf-8", newline="\n") as handle:
+        if need_nl:
+            handle.write("\n")
+        handle.write("\n".join(added) + "\n")
+
+    try:
+        _write_meta(corpus, added, batch, source_name)
+    except Exception:
+        pass
+
+    if mark and db_path:
+        db = get_db_path(db_path)
+        if db.is_file():
+            info["marked"] = mark_exported(db, added, batch)
+    return info
+
+
+def clear_corpus(corpus_path=None, batch=None, archive=True) -> dict:
+    """Полностью очищает файл корпуса (training_corpus.txt).
+
+    Корпус — это буфер строк, добавленных распознаванием чертежей, поэтому
+    очистка просто обнуляет файл и ничего не блокирует: при следующем
+    распознавании строки этого чертежа снова попадут в файл.
+
+    archive=True  — перед очисткой копия уходит в results/corpus_archive;
+    archive=False — файл обнуляется безвозвратно.
+
+    Метаданные (.sources.jsonl) обнуляются всегда: они описывают строки,
+    которых в файле больше нет.
+    """
+    _load_env()
     corpus = get_corpus_path(corpus_path)
     batch = batch or datetime.now().strftime("%Y%m%d_%H%M%S")
-    result = {"corpus": str(corpus), "archive": None, "lines": 0, "cleared": False}
+    result = {"corpus": str(corpus), "archive": None, "lines": 0, "cleared": False,
+              "archived": bool(archive), "batch": batch}
     if not corpus.is_file() or corpus.stat().st_size == 0:
         return result
     lines = read_corpus_lines(corpus)
-    archive_dir = corpus.parent / "corpus_archive"
-    archive_dir.mkdir(parents=True, exist_ok=True)
-    archive = archive_dir / f"{corpus.stem}_{batch}{corpus.suffix}"
-    shutil.copy2(corpus, archive)
+    archive_path = _archive_corpus(corpus, batch) if archive else None
     corpus.write_text("", encoding="utf-8")
-    result.update(archive=str(archive), lines=len(lines), cleared=True)
+    result.update(archive=archive_path, lines=len(lines), cleared=True)
 
     meta = corpus.with_suffix(".sources.jsonl")
     if meta.is_file() and meta.stat().st_size > 0:
-        shutil.copy2(meta, archive_dir / f"{corpus.stem}_{batch}.sources.jsonl")
         meta.write_text("", encoding="utf-8")
     return result
+
+
+def archive_and_clear(corpus_path=None, batch=None, archive=True) -> dict:
+    """Совместимый псевдоним clear_corpus (старое имя из CLI/API)."""
+    return clear_corpus(corpus_path=corpus_path, batch=batch, archive=archive)
 
 
 # --------------------------------------------------------------------------------------
@@ -381,7 +650,15 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--stats", action="store_true", help="статистика корпуса и меток")
     parser.add_argument("--pending", action="store_true", help="показать непомеченные строки")
-    parser.add_argument("--archive-clear", action="store_true", help="архивировать и очистить корпус")
+    parser.add_argument("--clear", "--archive-clear", dest="archive_clear",
+                        action="store_true",
+                        help="очистить файл корпуса (с архивом, если не указан --no-archive)")
+    parser.add_argument("--clean", action="store_true",
+                        help="почистить корпус: мусор, обрывки пунктов, дубли")
+    parser.add_argument("--no-dedupe", action="store_true", help="не убирать дубли при --clean")
+    parser.add_argument("--merge", action="store_true", help="склеивать обрывки с предыдущей строкой при --clean")
+    parser.add_argument("--no-archive", action="store_true",
+                        help="не архивировать перед --clean / --clear")
     parser.add_argument("--reset-batch", default=None)
     parser.add_argument("--reset-all", action="store_true")
     parser.add_argument("--reset-filtered", action="store_true")
@@ -401,8 +678,17 @@ def main() -> int:
         count = reset_export(args.db, batch=args.reset_batch, only_filtered=args.reset_filtered)
         print(json.dumps({"reset": count, "batch": args.reset_batch}, ensure_ascii=False))
         return 0
+    if args.clean:
+        info = clean_corpus(
+            corpus_path=args.out, min_len=args.min_len, max_len=args.max_len,
+            dedupe=not args.no_dedupe, merge_fragments=args.merge,
+            archive=not args.no_archive, dry_run=args.dry_run, batch=args.batch,
+        )
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
     if args.archive_clear:
-        print(json.dumps(archive_and_clear(args.out, args.batch), ensure_ascii=False, indent=2))
+        info = clear_corpus(args.out, args.batch, archive=not args.no_archive)
+        print(json.dumps(info, ensure_ascii=False, indent=2))
         return 0
 
     info = export_tokens_to_corpus(
