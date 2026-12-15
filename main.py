@@ -5,7 +5,7 @@ import sys
 
 from api_client import APIClient
 from logger import logger
-from ocr_processor import OCRProcessor
+from tt_extractor import OCRProcessor
 from pdf_processors import PdfProcessingFactory, TokenStorage
 import config_env as cfg
 
@@ -26,7 +26,7 @@ token_storage = TokenStorage(db_path=cfg.TOKEN_DB_PATH)
 
 # ----------------------- Единый OCR-движок -----------------------
 # Тот же класс, что и в admin_app.py (через PdfProcessingFactory → OCRPdfProcessor
-# → OCRProcessor). Настраиваем из env — единый источник истины.
+# → tt_extractor.OCRProcessor). Настраиваем из env — единый источник истины.
 ocr_engine = OCRProcessor(
     dpi=cfg.OCR_DPI,
     lang=cfg.OCR_LANG,

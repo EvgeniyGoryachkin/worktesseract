@@ -1,3 +1,10 @@
+"""ocr_processor.py — прежний OCR-движок (legacy).
+
+Рантайм (admin_app.py, main.py, pdf_processors.py) работает через
+tt_extractor.OCRProcessor. Этот модуль оставлен как запасной вариант и для
+сравнения: чтобы вернуться, достаточно поменять импорт в pdf_processors.py.
+"""
+
 import os
 import sys
 import datetime

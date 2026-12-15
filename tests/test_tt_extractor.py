@@ -255,5 +255,34 @@ class AssembleNumberingTests(unittest.TestCase):
         ])
 
 
+class ExtractBlocksShapeTests(unittest.TestCase):
+    """extract_with_blocks отдаёт блоки словарями с bbox — так их ждёт админка."""
+
+    def _processor(self):
+        processor = OCRProcessor(lang="rus_gost", production_mode=True)
+
+        class _Image:
+            shape = (1000, 1000, 3)
+
+        processor.pdf_to_images = lambda pdf_bytes: [_Image()]
+        processor.detect_text_blocks = lambda image: [{"bbox": (10, 20, 300, 400)}]
+        processor._merge_adjacent_boxes = lambda blocks: blocks
+        processor._suppress_overlapping_boxes = lambda blocks, page_area=None: blocks
+        processor.filter_noise_blocks = lambda image, blocks, **kwargs: blocks
+        processor.sort_blocks_by_columns = lambda blocks, tolerance: blocks
+        processor.extract_text_from_block = (
+            lambda image, bbox, **kwargs: ("1 Сварной шов тавровый", False, []))
+        processor._is_stamp_block = lambda text: False
+        return processor
+
+    def test_blocks_are_dicts_with_text_and_bbox(self):
+        text, blocks = self._processor().extract_with_blocks(b"pdf", "test.pdf")
+        self.assertIn("Сварной шов тавровый", text)
+        self.assertEqual(len(blocks), 1)
+        self.assertIsInstance(blocks[0], dict)
+        self.assertEqual(blocks[0]["bbox"], (10, 20, 300, 400))
+        self.assertIn("Сварной шов тавровый", blocks[0]["text"])
+
+
 if __name__ == "__main__":
     unittest.main()

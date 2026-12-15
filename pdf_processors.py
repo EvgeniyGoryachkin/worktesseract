@@ -33,7 +33,7 @@ except Exception:  # pragma: no cover
     fitz = None
 
 from logger import logger
-from ocr_processor import OCRProcessor
+from tt_extractor import OCRProcessor
 
 # ---------------------------------------------------------------------------
 # Текстовый слой: технические требования по нумерации пунктов
@@ -220,8 +220,9 @@ class OCRPdfProcessor(BasePdfProcessor):
     """
     OCR-процессор для .dwg.pdf.
 
-    Тонкая обёртка над ocr_processor.OCRProcessor — тот самый алгоритм,
-    который проверен локально (blocks + дроби + фильтр чертежей).
+    Тонкая обёртка над tt_extractor.OCRProcessor — тот самый алгоритм,
+    который проверен локально (blocks + дроби + фильтр чертежей + сборка
+    пунктов assemble_items). ocr_processor.py оставлен как прежний вариант.
     НЕ содержит собственной OCR-логики.
     """
 

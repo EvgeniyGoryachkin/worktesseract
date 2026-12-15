@@ -2,7 +2,6 @@ import requests
 from logger import logger
 import uuid
 from typing import Optional, List, Callable
-from ocr_processor import OCRProcessor
 
 
 class APIClient:

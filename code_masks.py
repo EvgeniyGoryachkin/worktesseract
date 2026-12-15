@@ -317,7 +317,7 @@ def main():
                     txts.append(fh.read())
             elif nm.lower().endswith(".pdf"):
                 try:
-                    from ocr_processor import OCRProcessor
+                    from tt_extractor import OCRProcessor
                     with open(p, "rb") as fh:
                         txts.append(OCRProcessor(dpi=300, lang="rus_gost",
                                                  production_mode=True)

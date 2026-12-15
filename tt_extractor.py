@@ -1361,9 +1361,10 @@ class OCRProcessor:
                                      if b[2] == max_items or b[2] >= 2]
 
             page_lines = []
-            for _bbox, lines, _items, cleaned in block_results:
+            for bbox, lines, _items, cleaned in block_results:
                 page_lines.extend(lines)
-                all_blocks.append(cleaned)
+                # bbox нужен админке для рамок блоков на превью (как в ocr_processor)
+                all_blocks.append({"text": cleaned, "bbox": bbox})
 
             if page_lines:
                 page_lines = self._trim_to_items(page_lines)

@@ -17,7 +17,8 @@
 - `main.py` — точка входа для запуска основных сценариев приложения;
 - `admin_app.py` — веб-интерфейс администратора и API для загрузки и обработки PDF-файлов;
 - `pdf_processors.py` — ядро обработки PDF: чтение страниц, анализ текста, подготовка OCR-пайплайна;
-- `ocr_processor.py` — логика распознавания текста через Tesseract и дальнейшая постобработка;
+- `tt_extractor.py` — распознавание текста через Tesseract и постобработка: блоки с bbox, дроби, фильтр чертежей/штампов, сборка пунктов `assemble_items`. Именно этот движок используют `admin_app.py` и `main.py` (через `PdfProcessingFactory` → `OCRPdfProcessor`);
+- `ocr_processor.py` — прежний OCR-движок (legacy, в рантайме не используется; оставлен для сравнения и отката);
 - `api_client.py` — клиент для интеграции с внешними сервисами и HTTP-эндпоинтами;
 - `logger.py` — логирование операций и диагностики;
 - `tests/` — регрессионные и функциональные тесты;
@@ -458,6 +459,7 @@ docker compose -f docker/docker-compose.yml up --build
 ├── logger.py
 ├── main.py
 ├── ocr_processor.py
+├── tt_extractor.py
 ├── pdf/
 ├── pdf_processors.py
 ├── requirements.txt
