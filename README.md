@@ -316,12 +316,38 @@ cp sub_modules/tesseract/tessdata/backups/rus_gost.20261210_100455.traineddata \
    sub_modules/tesseract/tessdata/rus_gost.traineddata
 ```
 
-### Если алфавит всё же нужен шире (вариант Б)
+### Расширение алфавита (доп. символы: римские цифры I, V, X)
 
-`Ø`, `±`, латиница и т. п. в модель так не добавить: нужен свой unicharset и
-стартовая модель с этим алфавитом (обучение с нуля или `unicharset_extractor`
-по всем строкам + полный retrain), после чего fine-tune снова идёт без смены
-набора символов. Для отладки фильтр можно выключить:
+Алфавит можно расширить управляемо — через `FINETUNE_EXTRA_CHARS` в `.env`
+(или `--extra-chars`). Сейчас задано `FINETUNE_EXTRA_CHARS=IVX`: к 125 базовым
+символам добавляются латинские `I`, `V`, `X` (римские цифры), итого 128.
+
+Как это работает (руками unicharset не правится):
+1. Строки с `I/V/X` проходят фильтр (`allowed_chars` = базовый unicharset ∪ extra)
+   и попадают в ground-truth (`--text-file` теперь тоже идёт в GT: `stage_split`
+   объединяет корпус и доп. файлы).
+2. `merge_unicharsets` (базовый `*.lstm-unicharset` + `my.unicharset` из GT) даёт
+   unicharset из 128 символов → `combine_lang_model` собирает proto-model 128.
+3. `lstmtraining --continue_from … --old_traineddata rus_gost.traineddata`
+   конвертирует сеть 125 → 128 (поддерживаемая смена charset), а
+   `--stop_training --traineddata $(PROTO_MODEL)` сохраняет модель, т.к. charset
+   checkpoint и proto-model совпадают.
+
+Целевые строки лежат в `tresh/finetune_extra.txt` (римские цифры в контексте
+«Форма II.», «Исполнение IV.», «II. Технические требования»; «тК» из
+ГОСТ 30893.2-2002-тК; цифра 3 в размерах/допусках) — файл передаётся в обучение:
+
+```bash
+python finetune_tesseract.py --text-file tresh/finetune_extra.txt --fresh
+```
+
+`FINETUNE_SAMPLES_LIMIT=0` — брать все строки (раньше случайно выбирались 3000).
+`--fresh` нужен при смене алфавита: старые чекпойнты и вытащенный из прежней
+модели `.lstm` не подходят, make соберёт их заново из текущего `rus_gost.traineddata`.
+
+Важно: в extra можно добавлять только реально встречающиеся в GT символы —
+`Ø`, `±`, прочая латиница и т. п. так не добавляются (для них нужна своя
+стартовая модель/обучение с нуля). Для отладки фильтр выключается:
 
 ```bash
 python finetune_tesseract.py --no-charset-filter   # ожидаемо ломает --stop_training
@@ -371,7 +397,7 @@ ADMIN_USERNAME=admin
 ADMIN_PASSWORD=change_me
 ```
 
-Если проект использует дополнительные переменные окружения, их значения можно проверить в `.env`, `config.ini` и служебных конфигурациях.
+Если проект использует дополнительные переменные окружения, их значения можно проверить в `.env` и служебных конфигурациях (`config_env.py`).
 
 ### 4. Запуск веб-админ панели
 
@@ -416,9 +442,8 @@ http://localhost:5002
 Основные параметры находятся в:
 
 - `.env` — переменные окружения;
-- `config.ini` — настройки приложения, сервисов и локальных проверок;
 - `docker/docker-compose.yml` — контейнерный запуск;
-- `docker/Dockerfile` — образ Docker.
+- `docker/Dockerfile` — образ Docker (Debian), `docker/astralinux/Dockerfile` — Astra Linux.
 
 ## Тестирование
 
@@ -444,13 +469,37 @@ docker compose -f docker/docker-compose.yml up --build
 
 Контейнерный стек позволяет запускать проект в изолированной среде с нужными зависимостями и конфигурацией.
 
+Что важно знать про образ:
+
+- в образ копируются все `*.py` из корня (`main.py`, `admin_app.py`, `pdf_processors.py`, `tt_extractor.py` и т.д.);
+- дообученная модель `rus_gost.traineddata` берётся из `sub_modules/tesseract/tessdata/`
+  и кладётся в системный `tessdata` образа, поэтому `OCR_LANG=rus_gost` из `.env` работает
+  «из коробки» (путь ищется через `find … -name osd.traineddata`, т.к. зависит от дистрибутива);
+- настройки (`OCR_*`, `TAT_*`, `FINETUNE_*`, токены) приходят из `.env` через `env_file`;
+- `docker/Dockerfile` — Debian-вариант (python:3.10-slim-bookworm), `docker/astralinux/Dockerfile` — Astra Linux;
+- `.dockerignore` исключает `sub_modules/*` (кроме модели), `results/`, `pdf/`, `tests/` — сборка не тянет сотни мегабайт;
+- контейнер запускает воркер `main.py` (опрос API), `results/` монтируется с хоста.
+  Админка запускается разово с пробросом порта:
+
+```bash
+docker compose -f docker/docker-compose.yml run --rm -p 5002:5002 ocr_app python admin_app.py
+```
+
+Проверить модель в собранном образе:
+
+```bash
+docker compose -f docker/docker-compose.yml run --rm ocr_app tesseract --list-langs
+```
+
 ## Структура проекта
 
 ```text
 .
 ├── admin_app.py
 ├── api_client.py
-├── config.ini
+├── corpus_export.py
+├── finetune_tesseract.py
+├── .dockerignore
 ├── docker/
 │   ├── Dockerfile
 │   └── docker-compose.yml

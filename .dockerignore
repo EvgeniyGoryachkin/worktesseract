@@ -1,0 +1,25 @@
+# Контекст сборки: только код проекта и модель rus_gost.
+.git
+.gitignore
+results
+pdf
+tests
+test
+test_server
+*.log
+*.db
+ocr_debug
+tt_debug
+__pycache__
+*.pyc
+venv
+.venv
+.pytest_cache
+
+# sub_modules нужны только для модели rus_gost.traineddata (см. Dockerfile)
+sub_modules/*
+!sub_modules/tesseract
+sub_modules/tesseract/*
+!sub_modules/tesseract/tessdata
+sub_modules/tesseract/tessdata/*
+!sub_modules/tesseract/tessdata/rus_gost.traineddata

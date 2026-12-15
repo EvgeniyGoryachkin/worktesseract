@@ -29,8 +29,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr \
     tesseract-ocr-rus \
     libgl1 \
+    libglib2.0-0 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+# Дообученная модель rus_gost (OCR_LANG=rus_gost из .env): кладём в системный tessdata,
+# иначе в контейнере tesseract не найдёт язык. Путь ищем, т.к. он зависит от дистрибутива.
+COPY sub_modules/tesseract/tessdata/rus_gost.traineddata /tmp/rus_gost.traineddata
+RUN set -e; \
+    TESSDATA_DIR="$(dirname "$(find /usr/share /usr/local/share -name osd.traineddata -path '*tessdata*' 2>/dev/null | head -1)")"; \
+    test -n "$TESSDATA_DIR"; \
+    cp /tmp/rus_gost.traineddata "$TESSDATA_DIR/"; \
+    rm /tmp/rus_gost.traineddata; \
+    tesseract --list-langs | grep -qx rus_gost
 
 # Копируем готовое виртуальное окружение из билдера
 COPY --from=builder /opt/venv /opt/venv

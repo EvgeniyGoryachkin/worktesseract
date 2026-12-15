@@ -1,14 +1,19 @@
 version: "3.8"
 
+# Контейнер запускает воркер main.py (опрос API). Настройки (OCR_*, TAT_*, пули и т.д.)
+# приходят из .env через env_file; модель rus_gost уже в образе (см. docker/Dockerfile).
+#
+# Админка (веб-интерфейс, порт ADMIN_PORT=5002) в контейнере запускается разово:
+#   docker compose -f docker/docker-compose.yml run --rm -p 5002:5002 ocr_app python admin_app.py
+
 services:
   ocr_app:
     build:
-    # Контекст сборки – корень проекта (root)
+      # Контекст сборки – корень проекта (root)
       context: ..
       dockerfile: docker/Dockerfile
     container_name: ocr_app_dwg_to_text
     user: "${UID}:${GID}"
-    # (опционально) устанавливаем рабочую директорию внутри контейнера
     working_dir: /app
     env_file:
       - ../.env
@@ -16,6 +21,8 @@ services:
       - UID=${UID:-1000}
       - GID=${GID:-1000}
     volumes:
+      # Корпус обучения, логи и unique_tokens.db сохраняем на хосте
+      - ../results:/app/results:rw
       # Монтирование настроек времени
       - /etc/localtime:/etc/localtime:ro
       - /etc/timezone:/etc/timezone:ro
