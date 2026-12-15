@@ -384,18 +384,18 @@ EXTRA_FILE = TEACH_ROOT / "tresh" / "finetune_extra.txt"
 
 
 class ExtraTrainFileTests(unittest.TestCase):
-    def test_all_lines_pass_filter_with_roman_chars(self):
+    def test_all_lines_pass_filter(self):
         self.assertTrue(EXTRA_FILE.is_file(), f"нет файла {EXTRA_FILE}")
         lines = EXTRA_FILE.read_text(encoding="utf-8").splitlines()
         self.assertGreater(len(lines), 200)
-        cfg = SimpleNamespace(unicharset=BASE_UNICHARSET, extra_chars="IVX")
+        # Римские цифры из файла убраны: в ГОСТ-шрифте X ≡ Х, I ≡ | (данные противоречивы).
+        cfg = SimpleNamespace(unicharset=BASE_UNICHARSET, extra_chars="")
         kept, dropped, bad = ft.filter_text_lines(lines, ft.allowed_chars(cfg))
         self.assertEqual(dropped, 0, f"символы вне алфавита: {sorted(bad)}")
         text = chr(10).join(kept)
-        for token in ("тК", "Форма II.", "Исполнение IV.", "3 отв."):
+        for token in ("тК", "3 отв."):
             self.assertIn(token, text)
-        for ch in "IVX":
-            self.assertIn(ch, text)
+        self.assertFalse(set("IVX") & set(text), "римские цифры в extra не нужны")
 
     def test_parse_args_reads_extra_chars_from_env(self):
         with mock.patch.dict(os.environ, {"FINETUNE_EXTRA_CHARS": "IVX"}):

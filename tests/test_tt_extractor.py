@@ -1,7 +1,11 @@
 import unittest
+from pathlib import Path
 
 import tt_extractor
 from tt_extractor import OCRProcessor, assemble_items
+
+ft = tt_extractor
+TEACH_ROOT = Path(__file__).resolve().parents[1]
 
 
 class VoteTextsTests(unittest.TestCase):
@@ -282,6 +286,72 @@ class ExtractBlocksShapeTests(unittest.TestCase):
         self.assertIsInstance(blocks[0], dict)
         self.assertEqual(blocks[0]["bbox"], (10, 20, 300, 400))
         self.assertIn("Сварной шов тавровый", blocks[0]["text"])
+
+    def test_roman_numerals_normalized_inside_blocks(self):
+        processor = self._processor()
+        processor.extract_text_from_block = (
+            lambda image, bbox, **kwargs: ("Исполнение 1У. Класс У.", False, []))
+        text, blocks = processor.extract_with_blocks(b"pdf", "test.pdf")
+        self.assertIn("Исполнение IV. Класс V.", text)
+        self.assertIn("Исполнение IV. Класс V.", blocks[0]["text"])
+
+
+class RomanNumeralTests(unittest.TestCase):
+    """Римские цифры: в ГОСТ-шрифте X и Х — один контур, поэтому чиним контекстом."""
+
+    def test_category_with_slipped_strokes(self):
+        self.assertEqual(
+            ft.normalize_roman_numerals(
+                "Нормы оценки качества по Ш категории ОСТ 5Р.9654-2015."),
+            "Нормы оценки качества по III категории ОСТ 5Р.9654-2015.")
+
+    def test_cyrillic_homoglyphs_in_context(self):
+        cases = {
+            "Форма И.": "Форма II.",
+            "Исполнение 1У.": "Исполнение IV.",
+            "Класс У.": "Класс V.",
+            "Тип Х.": "Тип X.",
+            "рис. 1У": "рис. IV",
+            "табл. Х1.": "табл. XI.",
+        }
+        for source, expected in cases.items():
+            self.assertEqual(ft.normalize_roman_numerals(source), expected, source)
+
+    def test_latin_romans_are_kept(self):
+        for line in ("Форма II.", "II. Технические требования", "Класс IV.",
+                     "Размеры для исполнений I, II, III."):
+            self.assertEqual(ft.normalize_roman_numerals(line), line)
+
+    def test_item_numbers_are_not_converted(self):
+        for line in ("3 Тип соединения.", "1 Тип заготовки - отливка.",
+                     "2 Общие допуски по ГОСТ 30893.2-2002-тК."):
+            self.assertEqual(ft.normalize_roman_numerals(line), line)
+
+    def test_cyrillic_words_are_not_touched(self):
+        for line in ("Покрытие: Хим. Фос. прм.",
+                     "ОСТ В5Р.9374-81",
+                     "Св-04Х19Н1М3 ГОСТ 2246-70;",
+                     "Х = 25 мм",
+                     "Координата Х и У.",
+                     "Взаимное расположение паза Д трубы поз. 3."):
+            self.assertEqual(ft.normalize_roman_numerals(line), line)
+
+    def test_multiline_and_empty(self):
+        self.assertEqual(ft.normalize_roman_numerals(""), "")
+        self.assertIsNone(ft.normalize_roman_numerals(None))
+        self.assertEqual(
+            ft.normalize_roman_numerals("Форма И.\nКласс У."),
+            "Форма II.\nКласс V.")
+
+    def test_real_corpus_is_unchanged(self):
+        corpus = TEACH_ROOT / "results" / "training_corpus.txt"
+        if not corpus.is_file():
+            self.skipTest("нет корпуса")
+        changed = []
+        for line in corpus.read_text(encoding="utf-8", errors="replace").splitlines():
+            if ft.normalize_roman_numerals(line) != line:
+                changed.append(line)
+        self.assertEqual(changed, [], f"ложные срабатывания: {changed[:5]}")
 
 
 if __name__ == "__main__":

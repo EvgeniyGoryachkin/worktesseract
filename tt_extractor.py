@@ -70,6 +70,93 @@ def parse_item_number(line):
     return int(digits), body
 
 
+# --- Римские цифры: контекстная нормализация гомоглифов ---------------------
+# В шрифте ГОСТ 2.304 латинские I/X нарисованы теми же контурами, что «|» и «Х»,
+# а V обучением почти не набирается (в корпусе единицы примеров). Поэтому модель
+# выдаёт кириллические гомоглифы, а римские цифры восстанавливаем по контексту:
+# «по Ш категории» → «по III категории», «Исполнение 1У» → «Исполнение IV».
+_ROMAN_V = frozenset('VУуY')
+_ROMAN_X = frozenset('XХхЖж')
+_ROMAN_I = frozenset('I|1l')
+_ROMAN_CHARS = _ROMAN_V | _ROMAN_X | _ROMAN_I
+# Слипшиеся штрихи: модель читает «II» как «П»/«И», «III» как «Ш», «IV» как «М».
+_ROMAN_SLIPPED = {'Ш': 'III', 'ш': 'III', 'И': 'II', 'П': 'II', 'М': 'IV'}
+_ROMAN_VALID_RE = re.compile(r'^(X{0,3})(IX|IV|V?I{0,3})$')
+# Ключевые слова перед римской цифрой: «Форма IV», «раздел II», «рис. VI».
+_ROMAN_BEFORE = frozenset({
+    'форма', 'форме', 'исполнение', 'исполнении', 'вариант', 'варианте',
+    'схема', 'схеме', 'тип', 'типе', 'класс', 'класса', 'классу',
+    'категория', 'категории', 'степень', 'степени', 'группа', 'группе',
+    'серия', 'серии', 'модификация', 'модификации', 'раздел', 'разделе',
+    'рис', 'рисунок', 'табл', 'таблица', 'том', 'часть',
+})
+# Ключевые слова после римской цифры: «по III категории», «I класс».
+_ROMAN_AFTER = frozenset({
+    'категории', 'категория', 'класса', 'класс', 'степени', 'степень',
+    'группы', 'группа', 'формы', 'форма', 'исполнения', 'исполнение',
+    'типа', 'тип',
+})
+
+
+def _roman_from_token(core):
+    """'(токен) -> (римская запись | None, были ли замены)'."""
+    out = []
+    changed = False
+    for ch in core:
+        if ch in _ROMAN_V:
+            out.append('V')
+            changed = changed or ch != 'V'
+        elif ch in _ROMAN_X:
+            out.append('X')
+            changed = changed or ch != 'X'
+        elif ch in _ROMAN_I:
+            out.append('I')
+            changed = changed or ch != 'I'
+        else:
+            return None, False
+    roman = ''.join(out)
+    if not _ROMAN_VALID_RE.match(roman):
+        return None, False
+    return roman, changed
+
+
+def normalize_roman_numerals(text):
+    """Заменяет кириллические гомоглифы на латинские I/V/X в римских цифрах.
+
+    Работает только в явных контекстах («Форма II.», «по III категории»,
+    «рис. IV», строка-заголовок «II. Технические требования»), поэтому
+    «Хим. Фос. прм.», «Св-04Х19Н1М3», «поз. 5» и «Х = 25 мм» не меняются.
+    Иначе цифру от буквы отличить нельзя: в ГОСТ-шрифте X и Х — один контур.
+    """
+    if not text:
+        return text
+    result = []
+    for line in str(text).split('\n'):
+        words = line.split(' ')
+        out = []
+        for index, word in enumerate(words):
+            lead = word[:len(word) - len(word.lstrip('('))]
+            core = word[len(lead):].rstrip('.,;:')
+            tail = word[len(lead) + len(core):]
+            prev = words[index - 1].rstrip('.,;:').lower() if index else ''
+            nxt = words[index + 1].rstrip('.,;:').lower() if index + 1 < len(words) else ''
+            strong = prev in _ROMAN_BEFORE or (index == 0 and tail in ('.', ')'))
+            weak = nxt in _ROMAN_AFTER
+            if core and len(core) <= 7 and all(ch in _ROMAN_CHARS for ch in core):
+                roman, changed = _roman_from_token(core)
+                pure_digits = all(ch.isdigit() for ch in core)
+                # «1 Тип заготовки» — это пункт 1, а не римская I
+                if roman and changed and not (pure_digits and weak) and (strong or weak):
+                    out.append(f'{lead}{roman}{tail}')
+                    continue
+            if core in _ROMAN_SLIPPED and (strong or weak):
+                out.append(f'{lead}{_ROMAN_SLIPPED[core]}{tail}')
+                continue
+            out.append(word)
+        result.append(' '.join(out))
+    return '\n'.join(result)
+
+
 def assemble_items(lines, renumber=True, restore_missing=True):
     """Собирает пункты технических требований, опираясь на их номера.
 
@@ -1340,6 +1427,10 @@ class OCRProcessor:
                     if self.debug:
                         print(f"  Блок {block_info['bbox']} отброшен как штамп/служебное")
                     continue
+                # Римские цифры: в ГОСТ-шрифте X и Х — один контур, поэтому
+                # восстанавливаем латинские I/V/X по контексту («Форма IV»,
+                # «по III категории»), см. normalize_roman_numerals.
+                cleaned = normalize_roman_numerals(cleaned)
                 lines = [l for l in cleaned.split('\n') if l.strip()]
                 items = sum(1 for l in lines if self._ITEM_LINE_RE.match(l))
                 if self.debug:
