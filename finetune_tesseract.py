@@ -227,6 +227,19 @@ def filter_text_lines(lines, charset, keep_space=True):
     return kept, dropped, bad
 
 
+def allowed_chars(cfg) -> set[str]:
+    """Алфавит обучения: базовый unicharset модели + дополнительные символы.
+
+    Доп. символы (например, I V X для римских цифр) задаются
+    FINETUNE_EXTRA_CHARS / --extra-chars: они попадут в my.unicharset, и
+    merge_unicharsets расширит алфавит модели (125 → 128), а обучение с
+    --old_traineddata сконвертирует сеть.
+    """
+    chars = load_unicharset_chars(getattr(cfg, "unicharset", None))
+    extra = str(getattr(cfg, "extra_chars", "") or "")
+    return chars | {ch for ch in extra if not ch.isspace()}
+
+
 def traineddata_components(path) -> set[str]:
     """Компоненты контейнера .traineddata (через combine_tessdata -d)."""
     tool = shutil.which("combine_tessdata")
@@ -361,6 +374,7 @@ class Config:
     max_iterations: int
     log_dir: Path
     run_ts: str
+    extra_chars: str = ""
 
     def as_dict(self) -> dict:
         return {k: (str(v) if isinstance(v, Path) else v) for k, v in self.__dict__.items()}
@@ -440,6 +454,7 @@ def build_config(args) -> Config:
         max_iterations=args.max_iterations,
         log_dir=Path(args.log_dir).expanduser().resolve(),
         run_ts=ts(),
+        extra_chars=str(args.extra_chars or ""),
     )
 
 
@@ -534,7 +549,7 @@ def stage_collect(cfg: Config, args) -> dict:
         prepared.extend(wrap_line(line, args.max_len))
     prepared = list(dict.fromkeys(prepared))
 
-    charset = load_unicharset_chars(cfg.unicharset)
+    charset = allowed_chars(cfg)
     dropped_chars: set[str] = set()
     dropped_lines = 0
     if charset and not getattr(args, "no_charset_filter", False):
@@ -706,15 +721,26 @@ def stage_split(cfg: Config, args) -> dict:
     cwd = Path(args.split_cwd).expanduser().resolve() if args.split_cwd else default_cwd
     started = time.time()
 
-    # Готовим текст для генератора: только символы базового алфавита.
+    # Готовим текст для генератора: корпус + доп. txt-файлы (--text-file),
+    # только символы разрешённого алфавита (базовый unicharset + --extra-chars).
+    text_files = [Path(name).expanduser() for name in (getattr(args, "text_file", None) or [])]
     source_txt = Path(args.corpus_txt).expanduser()
-    if not source_txt.is_file():
+    if not source_txt.is_file() and not text_files:
         logger.warning("нет txt-корпуса %s — беру langdata %s", source_txt, cfg.training_text)
         source_txt = cfg.training_text
     split_text = source_txt
-    charset = load_unicharset_chars(cfg.unicharset)
+    charset = allowed_chars(cfg)
     if charset and not getattr(args, "no_charset_filter", False):
-        raw_lines = source_txt.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw_lines: list[str] = []
+        if source_txt.is_file():
+            raw_lines.extend(source_txt.read_text(encoding="utf-8", errors="replace").splitlines())
+        for path in text_files:
+            if not path.is_file():
+                logger.warning("нет файла: %s", path)
+                continue
+            raw_lines.extend(path.read_text(encoding="utf-8", errors="replace").splitlines())
+            logger.info("Доп. текст для split: %s", path)
+        raw_lines = list(dict.fromkeys(line for line in raw_lines if line.strip()))
         kept, dropped, bad = filter_text_lines(raw_lines, charset)
         cfg.log_dir.mkdir(parents=True, exist_ok=True)
         split_text = cfg.log_dir / f"split_text_{cfg.run_ts}.txt"
@@ -788,7 +814,7 @@ def check_gt_charset(cfg: Config, args) -> None:
     """
     if getattr(args, "no_charset_filter", False):
         return
-    charset = load_unicharset_chars(cfg.unicharset)
+    charset = allowed_chars(cfg)
     if not charset or not cfg.gt_dir.is_dir():
         return
     bad_files = 0
@@ -944,6 +970,8 @@ def parse_args(argv=None):
     text.add_argument("--no-dedupe", action="store_true")
     text.add_argument("--no-charset-filter", action="store_true",
                       help="не фильтровать символы вне алфавита модели (ломает --stop_training)")
+    text.add_argument("--extra-chars", default=env_str("FINETUNE_EXTRA_CHARS", ""),
+                      help="доп. символы к алфавиту модели, напр. IVX (римские цифры)")
 
     run = parser.add_argument_group("запуск")
     run.add_argument("--split-script", default=None)
@@ -967,8 +995,8 @@ def parse_args(argv=None):
 
 
 def main(argv=None) -> int:
-    args = parse_args(argv)
     load_env()
+    args = parse_args(argv)
     cfg = build_config(args)
     cfg.log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -983,6 +1011,11 @@ def main(argv=None) -> int:
     logger.info("txt-корпус   = %s", args.corpus_txt)
     logger.info("langdata     = %s", cfg.training_text)
     logger.info("unicharset   = %s", cfg.unicharset)
+    base_chars = load_unicharset_chars(cfg.unicharset)
+    extra_chars = "".join(sorted({ch for ch in (cfg.extra_chars or "") if not ch.isspace()}))
+    if base_chars:
+        logger.info("алфавит      = %d базовых + %d доп. (%s)",
+                    len(base_chars), len(extra_chars), " ".join(extra_chars) or "—")
     logger.info("ground-truth = %s", cfg.gt_dir)
     logger.info("generator    = %s", cfg.split_script)
     logger.info("fonts.conf   = %s", cfg.fonts_conf)

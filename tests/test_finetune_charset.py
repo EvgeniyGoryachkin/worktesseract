@@ -51,6 +51,7 @@ def fake_cfg(root: Path) -> SimpleNamespace:
         max_iterations=100,
         log_dir=root / "logs",
         run_ts="20261214_120000",
+        extra_chars="",
     )
 
 
@@ -75,6 +76,33 @@ class UnicharsetCharsTests(unittest.TestCase):
             self.assertEqual(ft.load_unicharset_chars(path), {"А", "б", "5"})
 
 
+class AllowedCharsTests(unittest.TestCase):
+    def test_base_alphabet_without_extra(self):
+        cfg = SimpleNamespace(unicharset=BASE_UNICHARSET, extra_chars="")
+        chars = ft.allowed_chars(cfg)
+        self.assertEqual(chars, ft.load_unicharset_chars(BASE_UNICHARSET))
+        self.assertNotIn("I", chars)
+        self.assertNotIn("V", chars)
+        self.assertNotIn("X", chars)
+
+    def test_extra_chars_added_to_base(self):
+        cfg = SimpleNamespace(unicharset=BASE_UNICHARSET, extra_chars="IVX")
+        chars = ft.allowed_chars(cfg)
+        self.assertEqual(chars - ft.load_unicharset_chars(BASE_UNICHARSET), {"I", "V", "X"})
+        # остальная латиница и спецсимволы по-прежнему не разрешены
+        for foreign in ("Y", "H", "Ø", "±"):
+            self.assertNotIn(foreign, chars)
+
+    def test_whitespace_in_extra_ignored(self):
+        cfg = SimpleNamespace(unicharset=BASE_UNICHARSET, extra_chars=" I V X ")
+        self.assertEqual(ft.allowed_chars(cfg) - ft.load_unicharset_chars(BASE_UNICHARSET),
+                         {"I", "V", "X"})
+
+    def test_missing_unicharset_gives_only_extra(self):
+        cfg = SimpleNamespace(unicharset=None, extra_chars="IVX")
+        self.assertEqual(ft.allowed_chars(cfg), {"I", "V", "X"})
+
+
 class FilterTextLinesTests(unittest.TestCase):
     def test_keeps_cyrillic_only(self):
         charset = ft.load_unicharset_chars(BASE_UNICHARSET)
@@ -92,6 +120,18 @@ class FilterTextLinesTests(unittest.TestCase):
         self.assertIn("±", bad)
         self.assertIn("H", bad)
         self.assertNotIn(" ", bad)
+
+    def test_roman_numerals_kept_only_with_extra_chars(self):
+        base = ft.load_unicharset_chars(BASE_UNICHARSET)
+        lines = ["Форма II.", "Исполнение IV.", "Класс V.", "Вариант XII.", "Класс Y."]
+        kept, dropped, bad = ft.filter_text_lines(lines, base)
+        self.assertEqual(kept, [])
+        self.assertEqual(dropped, 5)
+        self.assertEqual(bad, {"I", "V", "X", "Y"})
+        kept, dropped, bad = ft.filter_text_lines(lines, base | set("IVX"))
+        self.assertEqual(kept, ["Форма II.", "Исполнение IV.", "Класс V.", "Вариант XII."])
+        self.assertEqual(dropped, 1)
+        self.assertEqual(bad, {"Y"})
 
     def test_counts_and_bad_chars(self):
         kept, dropped, bad = ft.filter_text_lines(
@@ -237,6 +277,15 @@ class CheckGtCharsetTests(unittest.TestCase):
         self.args.no_charset_filter = True
         self.assertIsNone(ft.check_gt_charset(self.cfg, self.args))
 
+    def test_roman_numerals_allowed_with_extra_chars(self):
+        self._gt("rus_0", "Форма II.")
+        self._gt("rus_1", "Исполнение IV.")
+        with self.assertRaises(RuntimeError) as ctx:
+            ft.check_gt_charset(self.cfg, self.args)
+        self.assertIn("I", str(ctx.exception))
+        self.cfg.extra_chars = "IVX"
+        self.assertIsNone(ft.check_gt_charset(self.cfg, self.args))
+
     def test_dry_run_only_warns(self):
         self._gt("rus_1", "Ø300h12")
         self.args.dry_run = True
@@ -262,7 +311,7 @@ class StageSplitTests(unittest.TestCase):
         self.args = SimpleNamespace(split_cwd=None, corpus_txt=str(self.corpus),
                                     font_name=None, samples_limit=0, split_max_len=200,
                                     split_arg=None, dry_run=False,
-                                    no_charset_filter=False)
+                                    no_charset_filter=False, text_file=None)
 
     def _seen(self):
         path_arg, text = (self.cfg.gt_dir / "seen.txt").read_text(
@@ -285,12 +334,56 @@ class StageSplitTests(unittest.TestCase):
         ft.stage_split(self.cfg, self.args)
         self.assertEqual(self.corpus.read_text(encoding="utf-8"), before)
 
+    def test_text_file_lines_reach_split(self):
+        extra = self.root / "extra.txt"
+        extra.write_text(chr(10).join(["Форма II.", "3 отв. 5,5 мм.", "Класс Y."]) + chr(10),
+                         encoding="utf-8")
+        self.args.text_file = [str(extra)]
+        self.cfg.extra_chars = "IVX"
+        ft.stage_split(self.cfg, self.args)
+        _path, text = self._seen()
+        self.assertIn("Форма II.", text)
+        self.assertIn("3 отв. 5,5 мм.", text)
+        self.assertIn("Сварной шов тавровый", text)      # строки корпуса тоже на месте
+        self.assertNotIn("Класс Y.", text)               # латиница Y не разрешена
+
+    def test_text_file_roman_dropped_without_extra_chars(self):
+        extra = self.root / "extra.txt"
+        extra.write_text("Форма II.\n", encoding="utf-8")
+        self.args.text_file = [str(extra)]
+        ft.stage_split(self.cfg, self.args)
+        _path, text = self._seen()
+        self.assertNotIn("Форма II.", text)
+
     def test_no_charset_filter_uses_raw_corpus(self):
         self.args.no_charset_filter = True
         ft.stage_split(self.cfg, self.args)
         path_arg, text = self._seen()
         self.assertEqual(path_arg, self.corpus)
         self.assertIn("Ø300h12", text)
+
+
+EXTRA_FILE = TEACH_ROOT / "tresh" / "finetune_extra.txt"
+
+
+class ExtraTrainFileTests(unittest.TestCase):
+    def test_all_lines_pass_filter_with_roman_chars(self):
+        self.assertTrue(EXTRA_FILE.is_file(), f"нет файла {EXTRA_FILE}")
+        lines = EXTRA_FILE.read_text(encoding="utf-8").splitlines()
+        self.assertGreater(len(lines), 200)
+        cfg = SimpleNamespace(unicharset=BASE_UNICHARSET, extra_chars="IVX")
+        kept, dropped, bad = ft.filter_text_lines(lines, ft.allowed_chars(cfg))
+        self.assertEqual(dropped, 0, f"символы вне алфавита: {sorted(bad)}")
+        text = chr(10).join(kept)
+        for token in ("тК", "Форма II.", "Исполнение IV.", "3 отв."):
+            self.assertIn(token, text)
+        for ch in "IVX":
+            self.assertIn(ch, text)
+
+    def test_parse_args_reads_extra_chars_from_env(self):
+        with mock.patch.dict(os.environ, {"FINETUNE_EXTRA_CHARS": "IVX"}):
+            args = ft.parse_args([])
+        self.assertEqual(args.extra_chars, "IVX")
 
 
 if __name__ == "__main__":
