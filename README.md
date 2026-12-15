@@ -472,9 +472,12 @@ docker compose -f docker/docker-compose.yml up --build
 Что важно знать про образ:
 
 - в образ копируются все `*.py` из корня (`main.py`, `admin_app.py`, `pdf_processors.py`, `tt_extractor.py` и т.д.);
-- дообученная модель `rus_gost.traineddata` берётся из `sub_modules/tesseract/tessdata/`
-  и кладётся в системный `tessdata` образа, поэтому `OCR_LANG=rus_gost` из `.env` работает
-  «из коробки» (путь ищется через `find … -name osd.traineddata`, т.к. зависит от дистрибутива);
+- дообученная модель лежит в репозитории — `trained_data/rus_gost.traineddata` (обновляется
+  автоматически этапом `install` при дообучении) — и кладётся в системный `tessdata` образа,
+  поэтому `OCR_LANG=rus_gost` из `.env` работает «из коробки» (путь ищется через
+  `find … -name osd.traineddata`, т.к. зависит от дистрибутива);
+- `sub_modules/` (сабмодули tesseract/tesstrain/langdata) в образ не попадают, поэтому
+  сборка работает из чистого клона без `git submodule update`;
 - настройки (`OCR_*`, `TAT_*`, `FINETUNE_*`, токены) приходят из `.env` через `env_file`;
 - `docker/Dockerfile` — Debian-вариант (python:3.10-slim-bookworm), `docker/astralinux/Dockerfile` — Astra Linux;
 - `.dockerignore` исключает `sub_modules/*` (кроме модели), `results/`, `pdf/`, `tests/` — сборка не тянет сотни мегабайт;

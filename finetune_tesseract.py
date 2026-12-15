@@ -893,7 +893,9 @@ def find_traineddata(cfg: Config) -> Path | None:
 
 def stage_install(cfg: Config, args) -> dict:
     if args.dry_run:
-        logger.info("[dry-run] скопировал бы %s.traineddata → %s", cfg.model_name, cfg.tessdata_dir)
+        logger.info("[dry-run] скопировал бы %s.traineddata → %s и %s",
+                    cfg.model_name, cfg.tessdata_dir,
+                    cfg.teach_root / "trained_data" / f"{cfg.model_name}.traineddata")
         return {"installed": None}
 
     source = find_traineddata(cfg)
@@ -922,6 +924,15 @@ def stage_install(cfg: Config, args) -> dict:
     os.replace(tmp, target)
     logger.info("Установлено: %s (%.1f МБ)", target, target.stat().st_size / 1e6)
 
+    # Копия в репозиторий: из неё Docker собирает образ и она версионируется в git,
+    # поэтому модель не зависит от сабмодуля sub_modules/tesseract.
+    git_copy = cfg.teach_root / "trained_data" / f"{cfg.model_name}.traineddata"
+    git_copy.parent.mkdir(parents=True, exist_ok=True)
+    git_tmp = git_copy.with_suffix(".traineddata.tmp")
+    shutil.copy2(target, git_tmp)
+    os.replace(git_tmp, git_copy)
+    logger.info("git-копия модели → %s (%.1f МБ)", git_copy, git_copy.stat().st_size / 1e6)
+
     if shutil.which("tesseract"):
         env = os.environ.copy()
         env["TESSDATA_PREFIX"] = str(cfg.tessdata_dir)
@@ -935,6 +946,7 @@ def stage_install(cfg: Config, args) -> dict:
     return {"installed": str(target), "source": str(source),
             "backup": str(backup) if backup else None,
             "size_mb": round(target.stat().st_size / 1e6, 2),
+            "trained_data": str(git_copy),
             "components": sorted(traineddata_components(target))}
 
 

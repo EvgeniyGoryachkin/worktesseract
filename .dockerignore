@@ -16,10 +16,6 @@ venv
 .venv
 .pytest_cache
 
-# sub_modules нужны только для модели rus_gost.traineddata (см. Dockerfile)
-sub_modules/*
-!sub_modules/tesseract
-sub_modules/tesseract/*
-!sub_modules/tesseract/tessdata
-sub_modules/tesseract/tessdata/*
-!sub_modules/tesseract/tessdata/rus_gost.traineddata
+# sub_modules — сабмодули tesseract/tesstrain/langdata, в образ не нужны
+# (модель rus_gost лежит в trained_data/ и отслеживается в git)
+sub_modules

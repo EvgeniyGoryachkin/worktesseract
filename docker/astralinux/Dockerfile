@@ -35,7 +35,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Дообученная модель rus_gost (OCR_LANG=rus_gost из .env): кладём в системный tessdata,
 # иначе в контейнере tesseract не найдёт язык. Путь ищем, т.к. он зависит от дистрибутива.
-COPY sub_modules/tesseract/tessdata/rus_gost.traineddata /tmp/rus_gost.traineddata
+# Модель берём из trained_data/ (отслеживается в git), а не из сабмодуля sub_modules.
+COPY trained_data/rus_gost.traineddata /tmp/rus_gost.traineddata
 RUN set -e; \
     TESSDATA_DIR="$(dirname "$(find /usr/share /usr/local/share -name osd.traineddata -path '*tessdata*' 2>/dev/null | head -1)")"; \
     test -n "$TESSDATA_DIR"; \

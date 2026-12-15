@@ -212,6 +212,23 @@ class StageInstallTests(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), model.read_bytes())
         self.assertEqual(info["size_mb"], round((ft.MIN_MODEL_BYTES + 10) / 1e6, 2))
         self.assertTrue(info["backup"] and Path(info["backup"]).is_file())
+        # модель синхронизируется в git-копию trained_data/ (из неё собирается Docker)
+        git_copy = self.root / "trained_data" / "rus_gost.traineddata"
+        self.assertEqual(info["trained_data"], str(git_copy))
+        self.assertEqual(git_copy.read_bytes(), model.read_bytes())
+
+    def test_trained_data_copy_updated_on_reinstall(self):
+        model = self.cfg.output_dir / "rus_gost.traineddata"
+        model.write_bytes(bytes(ft.MIN_MODEL_BYTES + 1))
+        with mock.patch.object(ft.shutil, "which", return_value=None), \
+                mock.patch.object(ft, "find_traineddata", return_value=model):
+            ft.stage_install(self.cfg, self.args)
+        model.write_bytes(bytes(ft.MIN_MODEL_BYTES + 2))
+        with mock.patch.object(ft.shutil, "which", return_value=None), \
+                mock.patch.object(ft, "find_traineddata", return_value=model):
+            ft.stage_install(self.cfg, self.args)
+        git_copy = self.root / "trained_data" / "rus_gost.traineddata"
+        self.assertEqual(git_copy.stat().st_size, ft.MIN_MODEL_BYTES + 2)
 
 
 #_фейковый генератор ground-truth: пишет, какой текст ему передали, и создаёт одну тройку
