@@ -296,6 +296,186 @@ class ExtractBlocksShapeTests(unittest.TestCase):
         self.assertIn("Исполнение IV. Класс V.", blocks[0]["text"])
 
 
+class EngineFromEnvTests(unittest.TestCase):
+    """Движок обязан собираться из .env — иначе теряются дроби.
+
+    При общем kernel 30x90 дилатация слипает надпись материала в один блок,
+    дробная черта внутри не находится, и вместо
+    «Круг В1-1-НД-70 ГОСТ 2590-2006/Ст5пс1-3ГП ГОСТ 555-2005»
+    читается «Круг ВН-НЛ-/0 ГОГГ 2220-2008» (чертёж К7856-12014).
+    """
+
+    def test_from_env_uses_per_format_kernel(self):
+        import numpy as np
+        import config_env as cfg
+        engine = ft.OCRProcessor.from_env()
+        self.assertTrue(engine.auto_format)
+        self.assertTrue(engine.format_settings)
+        # лист A3: 420 мм по длинной стороне при 300 dpi
+        page = np.zeros((3509, 4963, 3), dtype=np.uint8)
+        kw, kh, di = engine._resolve_kernel_params(page)
+        a3 = cfg.OCR_FORMAT_SETTINGS["A3"]
+        self.assertEqual((kw, kh, di),
+                         (a3["kernel_width"], a3["kernel_height"],
+                          a3["dilation_iterations"]))
+
+    def test_overrides_are_applied(self):
+        engine = ft.OCRProcessor.from_env(debug=True, production_mode=False)
+        self.assertTrue(engine.debug)
+        self.assertFalse(engine.production_mode)
+
+    def test_entry_points_do_not_build_engine_by_hand(self):
+        """Ни одна точка входа не создаёт OCRProcessor с ручными параметрами."""
+        for name in ("pdf_processors.py", "main.py", "code_masks.py",
+                     "tt_extractor.py"):
+            source = (TEACH_ROOT / name).read_text(encoding="utf-8")
+            self.assertNotIn("OCRProcessor(dpi=", source, name)
+
+
+class NumberRefineTests(unittest.TestCase):
+    """Правило замены при пословном уточнении чисел (3↔5).
+
+    Общий проход читает «3-Пр3» как «5-Пр5», а одиночное слово (psm 8) —
+    верно. Но на настоящем «5...5-Пр5» psm 8 выдаёт «3...5-Пр3», поэтому
+    менять токен можно только при согласии двух проходов.
+    """
+
+    def setUp(self):
+        self.engine = OCRProcessor(lang="rus_gost", production_mode=False)
+
+    def test_digits_and_junk_helpers(self):
+        self.assertEqual(self.engine._digits_of("30895.1-2002-т."), "3089512002")
+        self.assertEqual(self.engine._junk_count("$-Пр3"), 1)
+        self.assertEqual(self.engine._junk_count("3-Пр3"), 0)
+
+    def test_accepts_when_digits_agree(self):
+        # «$-Пр3» (psm 6) и «3-Пр3» (psm 8) дают одну и ту же тройку
+        self.assertTrue(self.engine._accept_refined("3-Пр3", "33", "3"))
+        self.assertTrue(self.engine._accept_refined("26.020-80.", "2602080", "2602080"))
+
+    def test_rejects_when_psm8_flips_real_five(self):
+        # настоящее «5...5-Пр5»: psm 8 предлагает «3...5-Пр3» — не принимаем
+        self.assertFalse(self.engine._accept_refined("3...5-Пр3", "355", "555"))
+        self.assertFalse(self.engine._accept_refined("3,2", "32", "52"))
+
+    def test_accepts_known_standard_number_with_one_digit_fixed(self):
+        # 30895.1 → 30893.1: одна цифра, и номер есть в справочнике
+        self.assertTrue(self.engine._accept_refined(
+            "30893.1-2002-т.", "3089312002", "3089512002"))
+
+    def test_standard_number_regex_marks_only_numbers(self):
+        """Уточнять по двум голосам можно только номера стандартов.
+
+        Иначе «48», «77», «45» и подобные размеры получат ложное исправление.
+        """
+        regex = OCRProcessor._STANDARD_NUMBER_RE
+        for token in ("19905-2015", "7550-77", "30893.2-2002", "2.105-95",
+                      "29-02-889-93"):
+            self.assertTrue(regex.fullmatch(token), token)
+        for token in ("48", "77", "45", "155", "85816720", "45-50"):
+            self.assertFalse(regex.fullmatch(token), token)
+
+    def test_typefont_suffix_fixed_without_touching_height(self):
+        """«-Пр5» → «-Пр3», но высота шрифта («4...5») остаётся."""
+        engine = OCRProcessor(lang="rus_gost", production_mode=False)
+        self.assertEqual(engine._fix_typefont_suffix("6-Пр5", "6-Пр3"), "6-Пр3")
+        self.assertEqual(engine._fix_typefont_suffix("4...5-Пр5", "3...5-Пр3"),
+                         "4...5-Пр3")
+        # кандидат не подтверждает «-Пр3» — не меняем
+        self.assertEqual(engine._fix_typefont_suffix("6-Пр5", "6-Пр5"), "6-Пр5")
+        self.assertEqual(engine._fix_typefont_suffix("3-Пр3", "3-Пр3"), "3-Пр3")
+
+    def test_apply_number_fixes_replaces_substring(self):
+        fixes = {"19905-2015": "19903-2015", "7550-77": "7350-77"}
+        source = "1 Материал: Лист Б-О-ПН-8 ГОСТ 19905-2015/08Х18Н10Т-М46 ГОСТ 7550-77"
+        self.assertEqual(
+            OCRProcessor._apply_number_fixes(source, fixes),
+            "1 Материал: Лист Б-О-ПН-8 ГОСТ 19903-2015/08Х18Н10Т-М46 ГОСТ 7350-77")
+
+    def test_apply_number_fixes_ignores_absent_and_identical(self):
+        source = "ГОСТ 6465-76"
+        self.assertEqual(
+            OCRProcessor._apply_number_fixes(source, {"19905-2015": "19903-2015"}),
+            source)
+        self.assertEqual(
+            OCRProcessor._apply_number_fixes(source, {"6465-76": "6465-76"}),
+            source)
+
+    def test_subsequence_helper(self):
+        self.assertTrue(self.engine._is_subsequence("3", "33"))
+        self.assertFalse(self.engine._is_subsequence("555", "355"))
+
+
+class TechnicalTextTests(unittest.TestCase):
+    """Цифры 3/5/2 и класс допусков: то, что OCR стабильно портит.
+
+    Предобработка (масштаб, интерполяция, psm) цифру не чинит: «Ra 6,5»
+    читается так при любых настройках. Поэтому нормализуем по контексту.
+    """
+
+    def test_tolerance_class_extra_k_removed(self):
+        self.assertEqual(
+            ft.normalize_tolerance_class("Общие допуски по ГОСТ 30893.2-2002-ткК."),
+            "Общие допуски по ГОСТ 30893.2-2002-тК.")
+        self.assertEqual(
+            ft.normalize_tolerance_class("Допуски по ГОСТ 30893.2-2002 - mкK."),
+            "Допуски по ГОСТ 30893.2-2002 - mK.")
+        # без лишней «к» строка не меняется
+        for line in ("Общие допуски по ГОСТ 30893.2-2002-тК.",
+                     "Допуски по ГОСТ 30893.2-2002 - m."):
+            self.assertEqual(ft.normalize_tolerance_class(line), line)
+
+    def test_standard_number_one_digit_typo_fixed(self):
+        self.assertEqual(ft.fix_standard_codes("ГОСТ 30894.2-2002-ткК"),
+                         "ГОСТ 30893.2-2002-ткК")
+        self.assertEqual(ft.fix_standard_codes("ГОСТ 555-2005"),
+                         "ГОСТ 535-2005")
+
+    def test_confirmed_numbers_are_protected(self):
+        """Подтверждённый корпусом номер не «исправляется» на похожий."""
+        for line in ("ГОСТ 7350-77", "ГОСТ 535-2005", "ГОСТ 6465-76"):
+            self.assertEqual(ft.fix_standard_codes(line), line, line)
+
+    def test_unknown_number_is_kept(self):
+        line = "ГОСТ 19905-2015"
+        self.assertEqual(ft.fix_standard_codes(line), line)
+
+    def test_roughness_follows_gost_row(self):
+        cases = {"Ra 6,5": "Ra 6,3", "Ra 3,5": "Ra 3,2", "Ra 0.4": "Ra 0,4"}
+        for source, expected in cases.items():
+            self.assertEqual(ft.normalize_roughness(source), expected, source)
+        for line in ("Ra 6,3", "Ra 0,4", "Ra 12,5", "Ra 0,025", "Ra 25"):
+            self.assertEqual(ft.normalize_roughness(line), line)
+
+    def test_full_normalization_on_real_line(self):
+        self.assertEqual(
+            ft.normalize_technical_text(
+                "1 Материал-заменитель: Круг ... Ст5пс1-3ГП ГОСТ 555-2005"),
+            "1 Материал-заменитель: Круг ... Ст5пс1-3ГП ГОСТ 535-2005")
+        self.assertEqual(
+            ft.normalize_technical_text("4 Общие допуски по ГОСТ 30894.2-2002-ткК."),
+            "4 Общие допуски по ГОСТ 30893.2-2002-тК.")
+
+    def test_real_corpus_changes_only_known_typos(self):
+        corpus = TEACH_ROOT / "results" / "training_corpus.txt"
+        if not corpus.is_file():
+            self.skipTest("нет корпуса")
+        changed = []
+        for line in corpus.read_text(encoding="utf-8", errors="replace").splitlines():
+            fixed = ft.normalize_technical_text(line)
+            if fixed != line:
+                changed.append((line, fixed))
+        expected = [
+            ("1 Общие допуски по ГОСТ 30894.2-2002-ткК.",
+             "1 Общие допуски по ГОСТ 30893.2-2002-тК."),
+            ("5 Общие допуски по ГОСТ 30894.1-2002-т.",
+             "5 Общие допуски по ГОСТ 30893.1-2002-т."),
+            ("4 Общие допуски по ГОСТ 30893.2-2002-ткК.",
+             "4 Общие допуски по ГОСТ 30893.2-2002-тК."),
+        ]
+        self.assertEqual(changed, expected)
+
+
 class RomanNumeralTests(unittest.TestCase):
     """Римские цифры: в ГОСТ-шрифте X и Х — один контур, поэтому чиним контекстом."""
 
@@ -336,6 +516,42 @@ class RomanNumeralTests(unittest.TestCase):
                      "Взаимное расположение паза Д трубы поз. 3."):
             self.assertEqual(ft.normalize_roman_numerals(line), line)
 
+    def test_context_is_taken_across_line_break(self):
+        """На чертеже ключевое слово часто переносится на следующую строку.
+
+        Реальный случай с чертежа КЛАБ.301329.369СБ: «выполнить по ХУШ» /
+        «комплексу контроля», «по Ш» / «категории».
+        """
+        source = ("2 Контроль качества сварных соединений выполнить по ХУШ\n"
+                  "комплексу контроля ОСТ 5Р.9654-2015. Нормы оценки качества по Ш\n"
+                  "категории ОСТ 5Р.9654-2015.")
+        expected = ("2 Контроль качества сварных соединений выполнить по XVIII\n"
+                    "комплексу контроля ОСТ 5Р.9654-2015. Нормы оценки качества по III\n"
+                    "категории ОСТ 5Р.9654-2015.")
+        self.assertEqual(ft.normalize_roman_numerals(source), expected)
+
+    def test_slipped_strokes_inside_token(self):
+        """«ХУШ» — это XVIII, «!1» — это II: штрихи слиплись внутри токена."""
+        cases = {
+            "по ХУШ комплексу контроля": "по XVIII комплексу контроля",
+            "по !1 категории ОСТ 5Р.9634-2015.": "по II категории ОСТ 5Р.9634-2015.",
+            "по ХУ! комплексу контроля": "по XVI комплексу контроля",
+            "Форма П.": "Форма II.",
+        }
+        for source, expected in cases.items():
+            self.assertEqual(ft.normalize_roman_numerals(source), expected, source)
+
+    def test_range_and_enumeration(self):
+        """Перечисления и диапазоны: «разделов П-У1, 1Х, Х1, ХП»."""
+        self.assertEqual(
+            ft.normalize_roman_numerals(
+                "разработанной с учетом требований разделов П-У1, 1Х, Х1, ХП НП-104-18."),
+            "разработанной с учетом требований разделов II-VI, IX, XI, XII НП-104-18.")
+        # арабские номера пунктов перечислением не становятся римскими
+        self.assertEqual(ft.normalize_roman_numerals("1-5 категории"), "1-5 категории")
+        self.assertEqual(ft.normalize_roman_numerals("3, 4, 5 Тип соединения."),
+                         "3, 4, 5 Тип соединения.")
+
     def test_multiline_and_empty(self):
         self.assertEqual(ft.normalize_roman_numerals(""), "")
         self.assertIsNone(ft.normalize_roman_numerals(None))
@@ -352,6 +568,34 @@ class RomanNumeralTests(unittest.TestCase):
             if ft.normalize_roman_numerals(line) != line:
                 changed.append(line)
         self.assertEqual(changed, [], f"ложные срабатывания: {changed[:5]}")
+
+    def test_real_corpus_blocks_change_only_true_romans(self):
+        """На блоках (как в реальном OCR) меняются только настоящие римские.
+
+        Единственные изменения по всему корпусу (~14 000 строк) —
+        «по ХУШ» → «по XVIII» и «по !1» → «по II» из чертежа
+        КЛАБ.301329.369СБ.
+        """
+        corpus = TEACH_ROOT / "results" / "training_corpus.txt"
+        if not corpus.is_file():
+            self.skipTest("нет корпуса")
+        lines = corpus.read_text(encoding="utf-8", errors="replace").splitlines()
+        changed = []
+        for start in range(0, len(lines), 8):
+            block = "\n".join(lines[start:start + 8])
+            out = ft.normalize_roman_numerals(block)
+            if out == block:
+                continue
+            for before, after in zip(block.split("\n"), out.split("\n")):
+                if before != after:
+                    changed.append((before, after))
+        expected = [
+            ("2 Контроль качества сварных соединений выполнить по ХУШ",
+             "2 Контроль качества сварных соединений выполнить по XVIII"),
+            ("комплексу контроля ОСТ 5Р.9634-2015. Нормы оценки качества по !1",
+             "комплексу контроля ОСТ 5Р.9634-2015. Нормы оценки качества по II"),
+        ]
+        self.assertEqual(changed, expected)
 
 
 if __name__ == "__main__":

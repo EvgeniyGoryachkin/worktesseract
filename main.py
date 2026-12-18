@@ -25,26 +25,9 @@ send_url_template = f"{cfg.API_BASE_URL}{cfg.API_SEND_CONTENT}"
 token_storage = TokenStorage(db_path=cfg.TOKEN_DB_PATH)
 
 # ----------------------- Единый OCR-движок -----------------------
-# Тот же класс, что и в admin_app.py (через PdfProcessingFactory → OCRPdfProcessor
-# → tt_extractor.OCRProcessor). Настраиваем из env — единый источник истины.
-ocr_engine = OCRProcessor(
-    dpi=cfg.OCR_DPI,
-    lang=cfg.OCR_LANG,
-    psm=cfg.OCR_PSM,
-    min_area_ratio=cfg.OCR_MIN_AREA_RATIO,
-    width_tolerance=cfg.OCR_WIDTH_TOLERANCE,
-    save_images=cfg.SAVE_IMAGES,
-    save_dir=cfg.RESULTS_DIR,
-    use_advanced=cfg.OCR_USE_ADVANCED_RECOGNITION,
-    kernel_width=cfg.OCR_KERNEL_WIDTH,
-    kernel_height=cfg.OCR_KERNEL_HEIGHT,
-    dilation_iterations=cfg.OCR_DILATION_ITERATIONS,
-    debug=cfg.DEBUG,
-    production_mode=cfg.IS_PRODUCTION,
-    char_whitelist=cfg.OCR_CHAR_WHITELIST,
-    format_settings=cfg.OCR_FORMAT_SETTINGS,
-    auto_format=cfg.OCR_AUTO_FORMAT, 
-)
+# Тот же конструктор, что и во всех остальных точках входа: настройки берутся
+# из .env через config_env (per-format kernel важен для дробей).
+ocr_engine = OCRProcessor.from_env()
 
 
 class ProcessorAdapter:

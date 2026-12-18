@@ -52,6 +52,7 @@ RUN groupadd -r appuser && useradd -r -g appuser appuser
 
 WORKDIR /app
 COPY --chown=appuser:appuser *.py .
+COPY --chown=appuser:appuser codes_seed.txt codes_confirmed.txt ./
 
 # Делаем владельцем appuser
 RUN chown -R appuser:appuser /app

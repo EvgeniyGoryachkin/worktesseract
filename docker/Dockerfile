@@ -20,6 +20,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Вся логика проекта: main.py (воркер), admin_app.py, pdf_processors.py, tt_extractor.py и т.д.
 COPY *.py ./
 
+# Базы обозначений для normalize_technical_text (номера стандартов):
+# codes_seed.txt — эталонные, codes_confirmed.txt — подтверждённые корпусом.
+COPY codes_seed.txt codes_confirmed.txt ./
+
 # Дообученная модель rus_gost (OCR_LANG=rus_gost из .env): кладём в системный tessdata,
 # иначе в контейнере tesseract не найдёт язык. Путь ищем, т.к. он зависит от дистрибутива.
 # Модель берём из trained_data/ (отслеживается в git), а не из сабмодуля sub_modules.

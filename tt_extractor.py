@@ -1,6 +1,7 @@
 import os
 import sys
 import datetime
+import difflib
 import cv2
 import numpy as np
 import pytesseract
@@ -77,33 +78,50 @@ def parse_item_number(line):
 # «по Ш категории» → «по III категории», «Исполнение 1У» → «Исполнение IV».
 _ROMAN_V = frozenset('VУуY')
 _ROMAN_X = frozenset('XХхЖж')
-_ROMAN_I = frozenset('I|1l')
+_ROMAN_I = frozenset('I|1l!')
 _ROMAN_CHARS = _ROMAN_V | _ROMAN_X | _ROMAN_I
-# Слипшиеся штрихи: модель читает «II» как «П»/«И», «III» как «Ш», «IV» как «М».
+# Слипшиеся штрихи: модель читает «II» как «П»/«И»/«!1», «III» как «Ш»,
+# «IV» как «М». Разворачиваются в том числе внутри токена: «ХУШ» → «XVIII».
 _ROMAN_SLIPPED = {'Ш': 'III', 'ш': 'III', 'И': 'II', 'П': 'II', 'М': 'IV'}
+# Токен-кандидат: гомоглифы, слипшиеся штрихи и разделители перечислений
+# («разделов П-У1, 1Х, Х1»). Длина ограничена, чтобы не трогать слова целиком.
+_ROMAN_TOKEN_RE = re.compile(
+    '^[%s]{1,12}$' % re.escape(
+        ''.join(sorted(_ROMAN_CHARS | set(_ROMAN_SLIPPED))) + '-,'))
+# Разделители диапазонов и перечислений внутри токена.
+_ROMAN_SPLIT_RE = re.compile(r'([-,])')
 _ROMAN_VALID_RE = re.compile(r'^(X{0,3})(IX|IV|V?I{0,3})$')
 # Ключевые слова перед римской цифрой: «Форма IV», «раздел II», «рис. VI».
 _ROMAN_BEFORE = frozenset({
     'форма', 'форме', 'исполнение', 'исполнении', 'вариант', 'варианте',
     'схема', 'схеме', 'тип', 'типе', 'класс', 'класса', 'классу',
     'категория', 'категории', 'степень', 'степени', 'группа', 'группе',
-    'серия', 'серии', 'модификация', 'модификации', 'раздел', 'разделе',
+    'серия', 'серии', 'модификация', 'модификации',
+    'раздел', 'разделе', 'раздела', 'разделу', 'разделы', 'разделов',
     'рис', 'рисунок', 'табл', 'таблица', 'том', 'часть',
 })
 # Ключевые слова после римской цифры: «по III категории», «I класс».
 _ROMAN_AFTER = frozenset({
     'категории', 'категория', 'класса', 'класс', 'степени', 'степень',
     'группы', 'группа', 'формы', 'форма', 'исполнения', 'исполнение',
-    'типа', 'тип',
+    'типа', 'тип', 'комплекс', 'комплекса', 'комплексу', 'комплексе',
+    'категорий',
 })
 
 
 def _roman_from_token(core):
-    """'(токен) -> (римская запись | None, были ли замены)'."""
+    """'(токен) -> (римская запись | None, были ли замены)'.
+
+    Слипшиеся штрихи разворачиваются внутри токена, поэтому длина
+    результата может отличаться от длины исходного токена («ХУШ» → «XVIII»).
+    """
     out = []
     changed = False
     for ch in core:
-        if ch in _ROMAN_V:
+        if ch in _ROMAN_SLIPPED:
+            out.append(_ROMAN_SLIPPED[ch])
+            changed = True
+        elif ch in _ROMAN_V:
             out.append('V')
             changed = changed or ch != 'V'
         elif ch in _ROMAN_X:
@@ -120,6 +138,26 @@ def _roman_from_token(core):
     return roman, changed
 
 
+def _roman_tokens(core):
+    """'(токен) -> (римская запись | None, были ли замены) с диапазонами.
+
+    Каждая часть перечисления нормализуется отдельно, разделители
+    сохраняются: «П-У1, 1Х» → «II-VI, IX».
+    """
+    out = []
+    changed = False
+    for part in _ROMAN_SPLIT_RE.split(core):
+        if part in ('-', ','):
+            out.append(part)
+            continue
+        roman, part_changed = _roman_from_token(part)
+        if not roman:
+            return None, False
+        out.append(roman)
+        changed = changed or part_changed
+    return ''.join(out), changed
+
+
 def normalize_roman_numerals(text):
     """Заменяет кириллические гомоглифы на латинские I/V/X в римских цифрах.
 
@@ -127,34 +165,195 @@ def normalize_roman_numerals(text):
     «рис. IV», строка-заголовок «II. Технические требования»), поэтому
     «Хим. Фос. прм.», «Св-04Х19Н1М3», «поз. 5» и «Х = 25 мм» не меняются.
     Иначе цифру от буквы отличить нельзя: в ГОСТ-шрифте X и Х — один контур.
+
+    Контекст берётся по всему тексту, а не внутри строки: на чертеже строка
+    часто переносится ровно перед ключевым словом («выполнить по ХУШ» /
+    «комплексу контроля»), и тогда соседнее слово оказывается на другой
+    строке. Переводы строк при сборке сохраняются.
     """
     if not text:
         return text
-    result = []
+    chunks = []
+    starts = set()
     for line in str(text).split('\n'):
-        words = line.split(' ')
-        out = []
-        for index, word in enumerate(words):
-            lead = word[:len(word) - len(word.lstrip('('))]
-            core = word[len(lead):].rstrip('.,;:')
-            tail = word[len(lead) + len(core):]
-            prev = words[index - 1].rstrip('.,;:').lower() if index else ''
-            nxt = words[index + 1].rstrip('.,;:').lower() if index + 1 < len(words) else ''
-            strong = prev in _ROMAN_BEFORE or (index == 0 and tail in ('.', ')'))
-            weak = nxt in _ROMAN_AFTER
-            if core and len(core) <= 7 and all(ch in _ROMAN_CHARS for ch in core):
-                roman, changed = _roman_from_token(core)
-                pure_digits = all(ch.isdigit() for ch in core)
-                # «1 Тип заготовки» — это пункт 1, а не римская I
-                if roman and changed and not (pure_digits and weak) and (strong or weak):
-                    out.append(f'{lead}{roman}{tail}')
-                    continue
-            if core in _ROMAN_SLIPPED and (strong or weak):
-                out.append(f'{lead}{_ROMAN_SLIPPED[core]}{tail}')
+        chunk = [w for w in line.split(' ') if w]
+        if chunk:
+            starts.add(len(chunks))
+        chunks.extend(chunk)
+
+    out = []
+    # Перечисление после ключевого слова: «разделов П-У1, 1Х, Х1».
+    chain = False
+    for index, word in enumerate(chunks):
+        lead = word[:len(word) - len(word.lstrip('('))]
+        core = word[len(lead):].rstrip('.,;:')
+        tail = word[len(lead) + len(core):]
+        prev = chunks[index - 1].rstrip('.,;:').lower() if index else ''
+        nxt = chunks[index + 1].rstrip('.,;:').lower() if index + 1 < len(chunks) else ''
+        pure_digits = bool(core) and all(ch.isdigit() or ch == '-' for ch in core)
+        # Заголовок «II. Технические требования» — только в начале строки.
+        strong = prev in _ROMAN_BEFORE or (index in starts and tail in ('.', ')'))
+        weak = nxt in _ROMAN_AFTER
+        # Продолжение перечисления: элемент идёт за уже распознанной римской
+        # цифрой через запятую и сам состоит не из одних цифр (иначе «1, 2, 3»
+        # — это номера пунктов, а не римские цифры).
+        if chain and not pure_digits:
+            strong = True
+        chain = False
+        if core and _ROMAN_TOKEN_RE.match(core):
+            roman, changed = _roman_tokens(core)
+            # «1 Тип заготовки» — это пункт 1, а не римская I
+            if roman and changed and not (pure_digits and weak) and (strong or weak):
+                out.append(f'{lead}{roman}{tail}')
+                chain = tail.rstrip().endswith(',')
                 continue
-            out.append(word)
-        result.append(' '.join(out))
+        out.append(word)
+
+    result = []
+    pos = 0
+    for line in str(text).split('\n'):
+        chunk = [w for w in line.split(' ') if w]
+        result.append(' '.join(out[pos:pos + len(chunk)]))
+        pos += len(chunk)
     return '\n'.join(result)
+
+
+# --- Обозначения стандартов, классы допусков и шероховатость --------------
+# Tesseract систематически путает 3 с 5/2/4: «ГОСТ 30893.2-2002» читается
+# «30894.2», «535-2005» — «555-2005», «Ra 6,3» — «Ra 6,5». Предобработка
+# (масштаб, интерполяция, psm) это не лечит, поэтому чиним по контексту:
+# номер стандарта сверяем со списком валидных (codes_seed.txt), класс
+# допусков — по шаблону, шероховатость — по ряду ГОСТ 2789-73.
+_STANDARD_CODE_RE = re.compile(
+    r'(?P<prefix>\b(?:ГОСТ|ОСТ|ТУ)\s+)(?P<num>\d[\d.]{2,9})-(?P<year>\d{2,4})')
+# «…-2002-ткК» / «…-2002 - mкK»: модель вставляет лишнюю «к» перед классом.
+_TOLERANCE_CLASS_RE = re.compile(
+    r'(?P<head>\b(?:ГОСТ|ОСТ|ТУ)\s+\d[\d.]{2,9}-\d{2,4}\s*-?\s*)'
+    r'(?P<base>[тmмcсT])[кk](?P<grade>[КKHНLЛ])')
+_RA_RE = re.compile(r'(?P<prefix>\bRa\s*)(?P<value>\d+(?:[.,]\d+)?)')
+# Ряд Ra по ГОСТ 2789-73 (то, что реально встречается в чертежах).
+_RA_VALUES = frozenset({
+    '0,012', '0,025', '0,05', '0,1', '0,2', '0,4', '0,8', '1,6', '3,2',
+    '6,3', '12,5', '25', '50', '100',
+})
+_CODES_CACHE = {}
+
+
+def _seed_codes():
+    """Валидные номера стандартов и «неприкосновенный» список (кэшируется).
+
+    candidates — codes_seed.txt: эталонные обозначения, по ним ищем опечатку.
+    protected  — candidates + codes_confirmed.txt (номера, подтверждённые
+    корпусом). Защищённый номер не «исправляется» никогда, иначе
+    ГОСТ 7350-77 легко превращается в ГОСТ 7550-77.
+    """
+    if 'codes' in _CODES_CACHE:
+        return _CODES_CACHE['codes']
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+
+    def read(path):
+        found = set()
+        try:
+            with open(path, encoding='utf-8', errors='replace') as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line or line.startswith('#'):
+                        continue
+                    match = _STANDARD_CODE_RE.search(line)
+                    if match:
+                        found.add((match.group('num'), match.group('year')))
+        except OSError:
+            pass
+        return found
+
+    candidates = read(os.path.join(base_dir, 'codes_seed.txt'))
+    confirmed = read(os.path.join(base_dir, 'codes_confirmed.txt'))
+    # Подтверждённые корпусом номера защищаем от «исправлений»: иначе
+    # ГОСТ 7350-77 превращался бы в 7550-77 (оба есть в справочнике).
+    _CODES_CACHE['codes'] = {
+        'candidates': candidates,
+        'protected': candidates | confirmed,
+    }
+    return _CODES_CACHE['codes']
+
+
+def _one_digit_apart(left, right):
+    """Строки той же длины, различающиеся ровно в одной позиции."""
+    return (len(left) == len(right)
+            and sum(1 for a, b in zip(left, right) if a != b) == 1)
+
+
+def fix_standard_codes(text):
+    """Исправляет номер стандарта по эталонному списку, если ошибка в одной цифре.
+
+    «ГОСТ 555-2005» → «ГОСТ 535-2005», «ГОСТ 30894.2-2002» → «ГОСТ 30893.2-2002»:
+    прочитанного номера нет среди эталонных, а кандидат отличается одной
+    цифрой при том же годе. Номера из «подтверждённых» (codes_confirmed.txt)
+    не трогаются — иначе существующий ГОСТ 7350-77 «исправлялся» бы на 7550-77.
+    """
+    table = _seed_codes()
+    candidates, protected = table['candidates'], table['protected']
+    if not candidates or not text:
+        return text
+    known_nums = {num for num, _year in candidates}
+
+    def repl(match):
+        num, year = match.group('num'), match.group('year')
+        if (num, year) in protected:
+            return match.group(0)
+        options = [other for other in known_nums
+                   if _one_digit_apart(num, other) and (other, year) in candidates]
+        if len(options) != 1:
+            return match.group(0)
+        return f"{match.group('prefix')}{options[0]}-{year}"
+
+    return _STANDARD_CODE_RE.sub(repl, text)
+
+
+def normalize_tolerance_class(text):
+    """Убирает лишнюю «к» в классе допусков: «-ткК» → «-тК», «mкK» → «mK»."""
+    if not text:
+        return text
+
+    def repl(match):
+        return f"{match.group('head')}{match.group('base')}{match.group('grade')}"
+
+    return _TOLERANCE_CLASS_RE.sub(repl, text)
+
+
+def normalize_roughness(text):
+    """Приводит Ra к ряду ГОСТ 2789-73: «Ra 6,5» → «Ra 6,3».
+
+    Значение вне ряда заменяется, только если есть ровно один кандидат из
+    ряда, отличающийся одной цифрой (иначе оставляем как прочитано).
+    """
+    if not text:
+        return text
+
+    def repl(match):
+        value = match.group('value').replace('.', ',')
+        if value in _RA_VALUES:
+            return f"{match.group('prefix')}{value}"
+        candidates = [known for known in _RA_VALUES
+                      if _one_digit_apart(value, known)]
+        if len(candidates) != 1:
+            return match.group(0)
+        return f"{match.group('prefix')}{candidates[0]}"
+
+    return _RA_RE.sub(repl, text)
+
+
+def normalize_technical_text(text):
+    """Чинит обозначения, которые OCR стабильно портит в цифрах.
+
+    Порядок важен: сначала номер стандарта (по списку валидных), затем класс
+    допусков (он стоит сразу после номера), затем шероховатость Ra.
+    """
+    if not text:
+        return text
+    text = fix_standard_codes(text)
+    text = normalize_tolerance_class(text)
+    return normalize_roughness(text)
 
 
 def assemble_items(lines, renumber=True, restore_missing=True):
@@ -281,6 +480,41 @@ class OCRProcessor:
         self.auto_format = auto_format
         if self.save_images or not self.production_mode:
             os.makedirs(self.save_dir, exist_ok=True)
+
+    @classmethod
+    def from_env(cls, **overrides):
+        """Собирает движок из config_env — единый источник настроек OCR.
+
+        Все точки входа (CLI `python3 tt_extractor.py`, `pdf_processors`,
+        `main.py`, `code_masks`) должны создавать движок только так. Иначе
+        общие kernel_* расходятся с per-format настройками: при kernel 30x90
+        вертикальная дилатация слипает надпись в один блок, дробная черта
+        внутри него не находится и вместо «Круг …-70 ГОСТ 2590-2006/Ст3пс1-3ГП
+        ГОСТ 535-2005» читается «Круг ВН-НЛ-/0 ГОГГ 2220-2008»
+        (чертёж К7856-12014). При per-format A3 (30x60) блоки мелкие и
+        дробь распознаётся.
+        """
+        import config_env as cfg
+        params = dict(
+            dpi=cfg.OCR_DPI,
+            lang=cfg.OCR_LANG,
+            psm=cfg.OCR_PSM,
+            min_area_ratio=cfg.OCR_MIN_AREA_RATIO,
+            width_tolerance=cfg.OCR_WIDTH_TOLERANCE,
+            save_images=cfg.SAVE_IMAGES,
+            save_dir=cfg.RESULTS_DIR,
+            use_advanced=cfg.OCR_USE_ADVANCED_RECOGNITION,
+            kernel_width=cfg.OCR_KERNEL_WIDTH,
+            kernel_height=cfg.OCR_KERNEL_HEIGHT,
+            dilation_iterations=cfg.OCR_DILATION_ITERATIONS,
+            debug=cfg.DEBUG,
+            production_mode=cfg.IS_PRODUCTION,
+            char_whitelist=cfg.OCR_CHAR_WHITELIST,
+            format_settings=cfg.OCR_FORMAT_SETTINGS,
+            auto_format=cfg.OCR_AUTO_FORMAT,
+        )
+        params.update(overrides)
+        return cls(**params)
 
     def _detect_page_format(self, image):
         """Определяет формат страницы по длинной стороне в мм.
@@ -1149,6 +1383,303 @@ class OCRProcessor:
             return f"{first_line}\n{bottom_txt}"
         return first_line
 
+    # ===== УТОЧНЕНИЕ ЧИСЛОВЫХ ТОКЕНОВ =====================================
+    # Общий проход (psm 4/6) путает 3 с 5: «шрифтом 3-Пр3» читается как
+    # «5-Пр5», «ГОСТ 30893.1» — «50894.1». На кропе ОДНОГО слова (psm 8)
+    # те же цифры читаются верно, но не всегда: на настоящем «5...5-Пр5»
+    # psm 8 даёт «3...5-Пр3». Поэтому заменяем токен только тогда, когда
+    # psm 6 (общий проход) и psm 8 (одиночное слово) согласны по цифрам.
+    _REFINE_MAX_HEIGHT = 1200    # блоки требований (не штамп/лист целиком)
+    _REFINE_MAX_TOKENS = 40      # ограничение по времени распознавания
+    # Номер стандарта: «19903-2015», «7550-77», «30893.2-2002», «2.105-95»,
+    # а также многогрупповые «29-02-889-93» (ТУ).
+    _STANDARD_NUMBER_RE = re.compile(
+        r'(?:\d{1,5}\.\d{1,3}|\d{3,5})-\d{2,4}'      # 19903-2015, 2.105-95
+        r'|\d{1,5}(?:-\d{1,5}){2,3}-\d{2,4}')         # 29-02-889-93 (ТУ)
+    # Обозначение шрифта «3-Пр3» / «4...5-Пр3»: по корпусу (170 вхождений)
+    # после «Пр» всегда стоит 3, варианта «-Пр5» не встречается ни разу.
+    _TYPEFONT_SUFFIX_RE = re.compile(r'(-Пр)(\d)')
+    _REFINE_MIN_RATIO = 0.6      # сходство строки текста и строки psm 6
+
+    @staticmethod
+    def _digits_of(text):
+        return ''.join(ch for ch in (text or '') if ch.isdigit())
+
+    @staticmethod
+    def _letters_of(text):
+        return ''.join(ch.lower() for ch in (text or '') if ch.isalpha())
+
+    @staticmethod
+    def _junk_count(text):
+        return len(re.findall(r'[|\[\]{}<>\\^~=!$]', text or ''))
+
+    @classmethod
+    def _is_numberish(cls, core):
+        """Токен стоит перечитывать: в нём цифры или маркировка «3-Пр3»."""
+        if not core or len(core) > 26:
+            return False
+        if sum(ch.isdigit() for ch in core) >= 2:
+            return True
+        return bool(re.search(r'^\d-?Пр\d', core))
+
+    @staticmethod
+    def _is_subsequence(needle, haystack):
+        """Все символы needle идут в haystack в том же порядке."""
+        it = iter(haystack)
+        return all(ch in it for ch in needle)
+
+    @staticmethod
+    def _is_known_code(token):
+        """Токен — номер стандарта из эталонного списка."""
+        match = _STANDARD_CODE_RE.search(f'ГОСТ {token}')
+        if not match:
+            return False
+        return (match.group('num'), match.group('year')) in _seed_codes()['candidates']
+
+    def _accept_refined(self, candidate, candidate_digits, data_digits):
+        """Стоит ли заменять токен результатом одиночного перечитывания.
+
+        Принимаем только подтверждённые случаи: цифры совпали; data потерял
+        одну цифру, подменив её мусором («$-Пр3» → «3-Пр3»); либо исправлена
+        ровно одна цифра и результат — известный номер стандарта.
+        Иначе на настоящем «5...5-Пр5» psm 8 даёт «3...5-Пр3» и портит текст.
+        """
+        if not candidate_digits or not data_digits:
+            return False
+        if candidate_digits == data_digits:
+            return True
+        if (len(candidate_digits) == len(data_digits) + 1
+                and self._is_subsequence(data_digits, candidate_digits)):
+            return True
+        if (len(candidate_digits) == len(data_digits)
+                and sum(1 for a, b in zip(candidate_digits, data_digits) if a != b) == 1
+                and self._is_known_code(candidate)):
+            return True
+        return False
+
+    def _refine_word(self, gray, x, y, w, h):
+        """Перечитывает слово как одиночный токен с двумя отступами.
+
+        Возвращает только согласованный результат: если отступы 6 и 10 px
+        дали одинаковый цифровой скелет, слово подтверждено двумя проходами.
+        """
+        limit_h, limit_w = gray.shape[:2]
+        variants = []
+        for pad in (6, 10):
+            y1, y2 = max(0, y - pad), min(limit_h, y + h + pad)
+            x1, x2 = max(0, x - pad), min(limit_w, x + w + pad)
+            roi = gray[y1:y2, x1:x2]
+            if roi.size == 0:
+                continue
+            text = pytesseract.image_to_string(
+                roi, lang=self.lang, config='--psm 8').strip()
+            if text:
+                variants.append(text)
+        if not variants:
+            return ''
+        # Возвращаем самый «чистый» вариант; принимать ли его — решают
+        # _accept_refined и правило обозначения шрифта ниже.
+        best = min(variants, key=self._junk_count)
+        return best if self._junk_count(best) == 0 else ''
+
+    @classmethod
+    def _fix_typefont_suffix(cls, text, candidate):
+        """Правит тип шрифта: «6-Пр5» → «6-Пр3» (высота не трогается).
+
+        В корпусе все обозначения — «-Пр3» (170 вхождений, «-Пр5» нет ни
+        одного), поэтому суффикс приводится к 3, но только если одиночное
+        чтение того же кропа тоже дало «-Пр3». Высота шрифта при этом не
+        меняется: «4...5-Пр5» → «4...5-Пр3».
+        """
+        if not text or not candidate or '-Пр' not in text:
+            return text
+        if not re.search(r'-Пр3(?!\d)', candidate):
+            return text
+        return cls._TYPEFONT_SUFFIX_RE.sub(lambda m: f'{m.group(1)}3', text)
+
+    def _page_number_fixes(self, image):
+        """Исправления номеров стандартов по всей странице.
+
+        Строка материала в блоке часто склеена, поэтому `image_to_data` по
+        блоку номер не находит. По странице же целые номера находятся, и для
+        них можно перечитать кроп одиночным словом. Замена принимается только
+        при согласии двух голосов (rus_gost и eng) против общего прохода.
+        Возвращает {прочитанный_номер: исправленный_номер}.
+        """
+        if image is None or not isinstance(image, np.ndarray) or image.ndim < 2:
+            return {}
+        try:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            data = pytesseract.image_to_data(
+                gray, lang=self.lang, output_type=Output.DICT, config='--psm 6')
+        except Exception:
+            return {}
+        limit_h, limit_w = gray.shape[:2]
+        fixes = {}
+        checked = 0
+        for index in range(len(data['text'])):
+            word = data['text'][index].strip('.,;:()')
+            if checked >= 20 or not self._STANDARD_NUMBER_RE.fullmatch(word):
+                continue
+            if word in fixes:
+                continue
+            checked += 1
+            x, y = data['left'][index], data['top'][index]
+            w, h = data['width'][index], data['height'][index]
+            if w < 10 or h < 10:
+                continue
+            pad = 8
+            roi = gray[max(0, y - pad):min(limit_h, y + h + pad),
+                       max(0, x - pad):min(limit_w, x + w + pad)]
+            if roi.size == 0:
+                continue
+            try:
+                rus = pytesseract.image_to_string(
+                    roi, lang=self.lang, config='--psm 8').strip().strip('.,;:')
+                eng = pytesseract.image_to_string(
+                    roi, lang='eng',
+                    config='--psm 8 -c tessedit_char_whitelist=0123456789.,-').strip().strip('.,;:')
+            except Exception:
+                continue
+            word_digits = self._digits_of(word)
+            # Голос принимается, только если он похож на номер и совпал по
+            # количеству цифр (иначе это лишняя/потерянная цифра, а не 3↔5).
+            votes = []
+            for value in (rus, eng):
+                if (value and self._STANDARD_NUMBER_RE.fullmatch(value)
+                        and len(self._digits_of(value)) == len(word_digits)
+                        and self._digits_of(value) != word_digits):
+                    votes.append(value)
+            if not votes:
+                continue
+            # Обычный номер (одна группа-год): нужны ДВА согласных голоса,
+            # иначе eng легко выдаёт «7350-71» вместо «7350-77».
+            if word.count('-') <= 1:
+                if len(votes) < 2:
+                    continue
+                if self._digits_of(votes[0]) != self._digits_of(votes[1]):
+                    continue
+            else:
+                # Многогрупповой номер (ТУ 29-02-889-93): rus_gost на таких
+                # кропах нестабилен, доверяем eng, но только при отличии в
+                # одну цифру от прочитанного.
+                if sum(1 for a, b in zip(self._digits_of(votes[0]), word_digits)
+                       if a != b) != 1:
+                    continue
+            fixes[word] = votes[0]
+        return fixes
+
+    @staticmethod
+    def _apply_number_fixes(text, fixes):
+        """Подстрочная замена номеров (строка материала бывает склеена)."""
+        if not text or not fixes:
+            return text
+        for wrong, right in fixes.items():
+            if wrong == right:
+                continue
+            if wrong in text:
+                text = text.replace(wrong, right)
+                continue
+            # В тексте номер мог быть прочитан иначе (на одну цифру):
+            # ищем ближайший номер той же длины и заменяем его.
+            for found in re.findall(r'[\d.]+(?:-[\d]+)+', text):
+                if (len(found) == len(wrong)
+                        and sum(1 for a, b in zip(found, wrong) if a != b) == 1):
+                    text = text.replace(found, right, 1)
+                    break
+        return text
+
+    def _refine_numbers(self, block_image, text):
+        """Уточняет числовые токены блока по одиночному перечитыванию.
+
+        Строки текста сопоставляются со строками psm 6 по числу слов и
+        буквенному скелету; номер пункта (первый токен строки) не трогается.
+        """
+        if not text or block_image is None or block_image.size == 0:
+            return text
+        if block_image.shape[0] > self._REFINE_MAX_HEIGHT:
+            return text
+        gray = cv2.cvtColor(block_image, cv2.COLOR_BGR2GRAY)
+        try:
+            data = pytesseract.image_to_data(
+                gray, lang=self.lang, output_type=Output.DICT, config='--psm 6')
+        except Exception:
+            return text
+        data_lines = {}
+        for index in range(len(data['text'])):
+            word = data['text'][index].strip()
+            if not word:
+                continue
+            key = (data['block_num'][index], data['par_num'][index],
+                   data['line_num'][index])
+            data_lines.setdefault(key, []).append({
+                'text': word,
+                'x': data['left'][index],
+                'y': data['top'][index],
+                'w': data['width'][index],
+                'h': data['height'][index],
+            })
+        ordered = [data_lines[key] for key in sorted(data_lines)]
+
+        budget = self._REFINE_MAX_TOKENS
+        used = set()
+        result = []
+        for line in text.split('\n'):
+            words = line.split()
+            if not words:
+                result.append(line)
+                continue
+            best_index, best_ratio = None, 0.0
+            line_letters = self._letters_of(line)
+            for index, data_line in enumerate(ordered):
+                if index in used or len(data_line) != len(words):
+                    continue
+                joined = ' '.join(item['text'] for item in data_line)
+                ratio = difflib.SequenceMatcher(
+                    None, line_letters, self._letters_of(joined)).ratio()
+                if ratio > best_ratio:
+                    best_index, best_ratio = index, ratio
+            if best_index is None or best_ratio < self._REFINE_MIN_RATIO:
+                result.append(line)
+                continue
+            used.add(best_index)
+            new_words = []
+            for position, (word, item) in enumerate(zip(words, ordered[best_index])):
+                core = word.strip('.,;:()')
+                data_core = item['text'].strip('.,;:()')
+                if position == 0 and re.fullmatch(r'\d{1,2}[.)*]?', core):
+                    new_words.append(word)      # номер пункта не трогаем
+                    continue
+                if budget <= 0 or not (self._is_numberish(core)
+                                       or self._is_numberish(data_core)):
+                    new_words.append(word)
+                    continue
+                budget -= 1
+                candidate = self._refine_word(
+                    gray, item['x'], item['y'], item['w'], item['h'])
+                if not candidate:
+                    new_words.append(word)
+                    continue
+                if self._accept_refined(candidate, self._digits_of(candidate),
+                                        self._digits_of(data_core)):
+                    # psm 6 и psm 8 сошлись по цифрам — доверяем
+                    new_words.append(candidate)
+                    continue
+                fixed = fix_standard_codes(candidate)
+                if fixed != candidate:
+                    # psm 8 дал валидный номер стандарта
+                    new_words.append(fixed)
+                    continue
+                # Последняя попытка для обозначения шрифта: «6-Пр5» → «6-Пр3»
+                # (в корпусе после «Пр» всегда 3), высота не меняется.
+                fixed_word = self._fix_typefont_suffix(word, candidate)
+                if fixed_word != word:
+                    new_words.append(fixed_word)
+                    continue
+                new_words.append(word)
+            result.append(' '.join(new_words))
+        return '\n'.join(result)
+
     def _ocr_block_plain(self, block_image):
         """Обычное распознавание блока целиком (psm 4)."""
         gray = cv2.cvtColor(block_image, cv2.COLOR_BGR2GRAY)
@@ -1185,8 +1716,12 @@ class OCRProcessor:
         if by_layout and self._text_quality(by_layout) > self._text_quality(plain):
             if self.debug:
                 print("    [block] выбран разбор по линии")
-            return by_layout, False, []
-        return plain, False, []
+            text = by_layout
+        else:
+            text = plain
+        # Точечное уточнение числовых токенов (3↔5): общий проход путает
+        # «3-Пр3» с «5-Пр5», а одиночное слово читается верно.
+        return self._refine_numbers(block_image, text), False, []
 
     # === ДОБАВЛЕНО 4: строки не склеиваются в абзацы ======================
     def clean_text(self, text):
@@ -1407,6 +1942,11 @@ class OCRProcessor:
             if self.debug:
                 for b in sorted_blocks:
                     print(f"  [sort] bbox={b['bbox']}")
+            # Номера стандартов ищем по всей странице: в блоке строка
+            # материала часто склеена и номер в словах не выделяется.
+            number_fixes = self._page_number_fixes(image)
+            if self.debug and number_fixes:
+                print(f"  [numbers] исправления: {number_fixes}")
 
             # === ДОБАВЛЕНО 5a: распознаём блоки и чистим строки ===
             block_results = []
@@ -1431,6 +1971,11 @@ class OCRProcessor:
                 # восстанавливаем латинские I/V/X по контексту («Форма IV»,
                 # «по III категории»), см. normalize_roman_numerals.
                 cleaned = normalize_roman_numerals(cleaned)
+                cleaned = self._apply_number_fixes(cleaned, number_fixes)
+                # Цифры 3/5/2 модель путает стабильно (30893→30894,
+                # Ra 6,3→Ra 6,5, класс «тК»→«ткК»): чиним по списку
+                # валидных стандартов, шаблону класса и ряду Ra.
+                cleaned = normalize_technical_text(cleaned)
                 lines = [l for l in cleaned.split('\n') if l.strip()]
                 items = sum(1 for l in lines if self._ITEM_LINE_RE.match(l))
                 if self.debug:
@@ -1519,6 +2064,8 @@ if __name__ == "__main__":
     with open(pdf_path, 'rb') as f:
         pdf_bytes = f.read()
 
-    processor = OCRProcessor(dpi=300, lang="rus_gost", psm=6, debug=args.debug, production_mode=False)
+    # Настройки — из .env (per-format kernel), иначе дробь в надписи
+    # материала теряется при слипании блока.
+    processor = OCRProcessor.from_env(debug=args.debug, production_mode=False)
     text = processor.extract_text(pdf_bytes, "debug")
     print(text)

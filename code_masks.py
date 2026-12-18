@@ -319,8 +319,7 @@ def main():
                 try:
                     from tt_extractor import OCRProcessor
                     with open(p, "rb") as fh:
-                        txts.append(OCRProcessor(dpi=300, lang="rus_gost",
-                                                 production_mode=True)
+                        txts.append(OCRProcessor.from_env(production_mode=True)
                                     .extract_text(fh.read(), nm))
                 except Exception as e:
                     print("пропуск", nm, e)

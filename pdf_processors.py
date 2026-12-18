@@ -232,26 +232,12 @@ class OCRPdfProcessor(BasePdfProcessor):
 
     @staticmethod
     def _build_default_engine():
-        """Собирает OCRProcessor из env через config_env — единый источник настроек."""
-        import config_env as cfg
-        return OCRProcessor(
-            dpi=cfg.OCR_DPI,
-            lang=cfg.OCR_LANG,
-            psm=cfg.OCR_PSM,
-            min_area_ratio=cfg.OCR_MIN_AREA_RATIO,
-            width_tolerance=cfg.OCR_WIDTH_TOLERANCE,
-            save_images=cfg.SAVE_IMAGES,
-            save_dir=cfg.RESULTS_DIR,
-            use_advanced=cfg.OCR_USE_ADVANCED_RECOGNITION,
-            kernel_width=cfg.OCR_KERNEL_WIDTH,
-            kernel_height=cfg.OCR_KERNEL_HEIGHT,
-            dilation_iterations=cfg.OCR_DILATION_ITERATIONS,
-            debug=cfg.DEBUG,
-            production_mode=cfg.IS_PRODUCTION,
-            char_whitelist=cfg.OCR_CHAR_WHITELIST,
-            format_settings=cfg.OCR_FORMAT_SETTINGS,
-            auto_format=True,
-        )
+        """Движок из env через единый конструктор tt_extractor.OCRProcessor.from_env.
+
+        Раньше параметры дублировались здесь и в main.py, поэтому per-format
+        kernel мог не примениться, блоки слипались и дроби терялись.
+        """
+        return OCRProcessor.from_env()
 
     @classmethod
     def supports(cls, file_name):
