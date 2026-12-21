@@ -406,6 +406,35 @@ class NumberRefineTests(unittest.TestCase):
         self.assertFalse(self.engine._is_subsequence("555", "355"))
 
 
+class TokenVoteHelpersTests(unittest.TestCase):
+    """Помощники голосования: замена только цифр, марка проволоки, точка в номере."""
+
+    def test_replace_digits_keeps_letters_and_punctuation(self):
+        cases = {
+            ("5Р.9654-2015", "596342015"): "5Р.9634-2015",
+            ("0,5", "03"): "0,3",
+            ("ЭА-595/9", "3959"): "ЭА-395/9",
+            ("Св-10Х16Н25АМ6", "1016256"): "Св-10Х16Н25АМ6",
+        }
+        for (token, digits), expected in cases.items():
+            self.assertEqual(OCRProcessor._replace_digits(token, digits), expected)
+
+    def test_replace_digits_requires_same_length(self):
+        self.assertEqual(OCRProcessor._replace_digits("0,5", "123"), "0,5")
+
+    def test_wire_grade_normalized_only_with_context(self):
+        line = "- сварные швы № 1, 4 проволокой С6-04Х19Н1ИМ3 ГОСТ 2246-70;"
+        self.assertIn("проволокой Св-04Х19Н1ИМ3", ft.normalize_wire_grade(line))
+        # без слова «проволок» не трогаем
+        self.assertEqual(ft.normalize_wire_grade("С6-04Х19Н1ИМ3"), "С6-04Х19Н1ИМ3")
+
+    def test_code_dot_restored_before_dictionary(self):
+        self.assertEqual(ft.normalize_code_dot("ОСТ 5Р,9634-2015:"),
+                         "ОСТ 5Р.9634-2015:")
+        self.assertEqual(ft.normalize_technical_text("18 ОСТ 5Р,9633-2015:"),
+                         "18 ОСТ 5Р.9634-2015:")
+
+
 class SuspectTokenTests(unittest.TestCase):
     """Голосование по одиночным чтениям для ошибок 3↔4/5.
 
@@ -499,8 +528,14 @@ class TechnicalTextTests(unittest.TestCase):
             if fixed != line:
                 changed.append((line, fixed))
         expected = [
+            ("Контроль качества сварных соединений выполнить по ОСТ 5Р.9654-2015.",
+             "Контроль качества сварных соединений выполнить по ОСТ 5Р.9634-2015."),
+            ("Нормы оценки качества по ОСТ 5Р.9654-2015.",
+             "Нормы оценки качества по ОСТ 5Р.9634-2015."),
             ("1 Общие допуски по ГОСТ 30894.2-2002-ткК.",
              "1 Общие допуски по ГОСТ 30893.2-2002-тК."),
+            ("требований разделов 2-4, 6-13, 15, 18 ОСТ 5Р.9633-2015:",
+             "требований разделов 2-4, 6-13, 15, 18 ОСТ 5Р.9634-2015:"),
             ("5 Общие допуски по ГОСТ 30894.1-2002-т.",
              "5 Общие допуски по ГОСТ 30893.1-2002-т."),
             ("4 Общие допуски по ГОСТ 30893.2-2002-ткК.",

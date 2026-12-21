@@ -225,7 +225,9 @@ def normalize_roman_numerals(text):
 # номер стандарта сверяем со списком валидных (codes_seed.txt), класс
 # допусков — по шаблону, шероховатость — по ряду ГОСТ 2789-73.
 _STANDARD_CODE_RE = re.compile(
-    r'(?P<prefix>\b(?:ГОСТ|ОСТ|ТУ)\s+)(?P<num>\d[\d.]{2,9})-(?P<year>\d{2,4})')
+    # Номер может содержать буквы: «ОСТ 5Р.9634-2015», «ОСТ В5Р.9374-81».
+    r'(?P<prefix>\b(?:ГОСТ|ОСТ|ТУ)\s+)'
+    r'(?P<num>(?:[А-ЯA-Z]{1,3})?\d[\d.А-ЯA-Z]{1,9})-(?P<year>\d{2,4})')
 # «…-2002-ткК» / «…-2002 - mкK»: модель вставляет лишнюю «к» перед классом.
 _TOLERANCE_CLASS_RE = re.compile(
     r'(?P<head>\b(?:ГОСТ|ОСТ|ТУ)\s+\d[\d.]{2,9}-\d{2,4}\s*-?\s*)'
@@ -343,6 +345,28 @@ def normalize_roughness(text):
     return _RA_RE.sub(repl, text)
 
 
+# Марка проволоки всегда «Св-» (Св-04Х19Н11М3, Св-10Х16Н25АМ6), но в
+# ГОСТ-шрифте «в» легко читается как «6»: «проволокой С6-04Х19Н1ИМ3».
+_WIRE_GRADE_RE = re.compile(r'\bС[6б]-(?=\d)')
+
+
+_CODE_COMMA_RE = re.compile(r'(\b(?:ГОСТ|ОСТ|ТУ)\s+[А-ЯA-Z0-9]{0,4}),(?=\d)')
+
+
+def normalize_code_dot(text):
+    """Возвращает точку в номере стандарта: «ОСТ 5Р,9634» → «ОСТ 5Р.9634»."""
+    if not text:
+        return text
+    return _CODE_COMMA_RE.sub(lambda m: f'{m.group(1)}.', text)
+
+
+def normalize_wire_grade(text):
+    """Возвращает «Св-» в марке проволоки, если рядом есть слово «проволок»."""
+    if not text or 'проволок' not in text.lower():
+        return text
+    return _WIRE_GRADE_RE.sub('Св-', text)
+
+
 def normalize_technical_text(text):
     """Чинит обозначения, которые OCR стабильно портит в цифрах.
 
@@ -351,8 +375,12 @@ def normalize_technical_text(text):
     """
     if not text:
         return text
+    # Сначала восстанавливаем точку в номере («5Р,9633» → «5Р.9633»), иначе
+    # словарная сверка номер не увидит.
+    text = normalize_code_dot(text)
     text = fix_standard_codes(text)
     text = normalize_tolerance_class(text)
+    text = normalize_wire_grade(text)
     return normalize_roughness(text)
 
 
@@ -1653,6 +1681,144 @@ class OCRProcessor:
                     break
         return text
 
+    def _needs_vote(self, core):
+        """Токен стоит перечитывать: в нём есть 3/4/5 и он не длинный ID."""
+        if not core or len(core) > 18:
+            return False
+        digits = self._digits_of(core)
+        if not digits or not (self._SUSPECT_DIGITS & set(digits)):
+            return False
+        # Номера стандартов чинит словарь (fix_standard_codes): голосование
+        # не должно перезаписывать уже исправленное значение.
+        if fix_standard_codes('ГОСТ ' + core) != 'ГОСТ ' + core:
+            return False
+        letters = sum(ch.isalpha() for ch in core)
+        if letters and not (0.2 <= len(digits) / len(core) <= 0.85):
+            return False
+        return True
+
+    @staticmethod
+    def _find_word_box(core, items):
+        """Ищет в data слово, соответствующее токену текста.
+
+        Сначала точное совпадение, затем — тот же буквенный скелет и та же
+        длина цифр с отличием ровно в одну цифру (текст мог быть прочитан
+        иначе: «0,5» против «0,3», «ЭА-595/9» против «ЭА-395/9»).
+        """
+        if core in items:
+            return items[core]
+        digits = OCRProcessor._digits_of(core)
+        letters = OCRProcessor._letters_of(core)
+        for word, boxes in items.items():
+            other_digits = OCRProcessor._digits_of(word)
+            if len(other_digits) != len(digits) or len(word) != len(core):
+                continue
+            if OCRProcessor._letters_of(word) != letters:
+                continue
+            if sum(1 for a, b in zip(digits, other_digits) if a != b) <= 2:
+                return boxes
+        return None
+
+    def _vote_with_context(self, gray, item, data_word):
+        """Голосование: data-слово плюс четыре одиночных чтения."""
+        votes = Counter()
+        variants = []
+        if data_word:
+            votes[self._digits_of(data_word)] += 1
+        for pad in (10, 12):
+            for lang, config in ((self.lang, '--psm 8'),
+                                 ('eng', '--psm 8 -c tessedit_char_whitelist=0123456789.,-')):
+                text = self._read_token(gray, item, pad, lang, config)
+                if not text:
+                    continue
+                votes[self._digits_of(text)] += 1
+                variants.append(text)
+        if not votes:
+            return ''
+        ranked = votes.most_common(2)
+        best_skeleton, best_votes = ranked[0]
+        second_votes = ranked[1][1] if len(ranked) > 1 else 0
+        if best_votes < self._SUSPECT_MIN_VOTES or best_votes <= second_votes:
+            return ''
+        return best_skeleton
+
+    @staticmethod
+    def _replace_digits(token, new_digits):
+        """Меняет цифры токена, сохраняя буквы и пунктуацию («5Р.9654» → «5Р.9634»)."""
+        if not token or not new_digits:
+            return token
+        current = ''.join(ch for ch in token if ch.isdigit())
+        if len(current) != len(new_digits):
+            return token
+        out = []
+        index = 0
+        for ch in token:
+            if ch.isdigit():
+                out.append(new_digits[index])
+                index += 1
+            else:
+                out.append(ch)
+        return ''.join(out)
+
+    def _apply_token_votes(self, text, gray, data):
+        """Уточняет числовые токены, которые реально попали в текст блока.
+
+        Основной проход (по блокам) путает 3 с 5 сильнее, чем общий проход по
+        странице: «поз. 3» → «поз. 5», «0,3 мм» → «0,5 мм», «ЭА-395/9» →
+        «ЭА-595/9», «КЛАБ.716331.012» → «716551.012». Поэтому слово из data
+        участвует в голосовании наравне с одиночными чтениями.
+        """
+        if not text or gray is None or data is None:
+            return text
+        if not (self._SUSPECT_DIGITS & set(self._digits_of(text))):
+            return text
+        items = {}
+        for index in range(len(data['text'])):
+            word = data['text'][index].strip()
+            core = word.strip('.,;:()')
+            if not core or len(core) > 24:
+                continue
+            width, height = data['width'][index], data['height'][index]
+            if width < 8 or height < 8:
+                continue
+            items.setdefault(core, (data['left'][index], data['top'][index],
+                                    width, height))
+        budget = 12
+        done = set()
+        tokens = []
+        for chunk in re.findall(r'\S+', text):
+            chunk = chunk.strip('.,;:()')
+            if chunk:
+                tokens.append(chunk)
+                # «ЭА-595/9» — единое слово, но «2590-2006/Ст5пс1-3ГП» — два:
+                # части после слэша добавляем как отдельные кандидаты.
+                for part in chunk.split('/'):
+                    part = part.strip('.,;:()')
+                    if part and part != chunk:
+                        tokens.append(part)
+        # Сначала токены с буквами (ЭА-595/9, КЛАБ.716551.012): именно в них
+        # основной проход ошибается чаще, а их немного.
+        ordered = sorted({t for t in tokens if t},
+                         key=lambda t: 0 if any(ch.isalpha() for ch in t) else 1)
+        for core in ordered:
+            if budget <= 0:
+                break
+            if core in done or not self._needs_vote(core):
+                continue
+            box = self._find_word_box(core, items)
+            if box is None:
+                continue
+            done.add(core)
+            budget -= 1
+            x, y, w, h = box
+            item = {'x': x, 'y': y, 'w': w, 'h': h}
+            data_word = next((word for word, b in items.items() if b == box), '')
+            voted = self._vote_with_context(gray, item, data_word)
+            candidate = self._replace_digits(core, voted)
+            if candidate and candidate != core:
+                text = text.replace(core, candidate, 1)
+        return text
+
     def _page_number_fixes(self, image, gray=None, data=None):
         """Исправления номеров стандартов по всей странице.
 
@@ -2128,6 +2294,7 @@ class OCRProcessor:
                 cleaned = normalize_roman_numerals(cleaned)
                 cleaned = self._apply_number_fixes(cleaned, number_fixes)
                 cleaned = self._apply_token_fixes(cleaned, token_fixes)
+                cleaned = self._apply_token_votes(cleaned, page_gray, page_data)
                 # Цифры 3/5/2 модель путает стабильно (30893→30894,
                 # Ra 6,3→Ra 6,5, класс «тК»→«ткК»): чиним по списку
                 # валидных стандартов, шаблону класса и ряду Ra.
