@@ -1497,7 +1497,163 @@ class OCRProcessor:
             return text
         return cls._TYPEFONT_SUFFIX_RE.sub(lambda m: f'{m.group(1)}3', text)
 
-    def _page_number_fixes(self, image):
+    # --- Голосование по одиночным чтениям для «троек» ---------------------
+    # Ошибки 3↔4/5 видны на смешанных токенах («Ст5пс1-3ГП», «4...5-Пр5»,
+    # «26.0З.2024»). Одиночное чтение тоже ошибается, поэтому голосуем по
+    # шести независимым: rus_gost и eng (цифровой whitelist) при трёх
+    # отступах. Голосование дорогое (6 вызовов на токен), поэтому берём не
+    # более 8 подозрительных токенов на страницу — время растёт на ~2-3 с.
+    _SUSPECT_MAX_TOKENS = 8
+    _SUSPECT_MIN_VOTES = 3
+    _SUSPECT_DIGITS = frozenset('345')
+
+    def _is_suspect_token(self, core):
+        if not core or len(core) > 16:
+            return False
+        digits = self._digits_of(core)
+        if not digits or not self._SUSPECT_DIGITS & set(digits):
+            return False
+        if self._STANDARD_NUMBER_RE.fullmatch(core):
+            return False                      # номера чинит _page_number_fixes
+        if '-Пр' in core or re.search(r'\d{2}[.\-]\d{2}[.\-]\d{2,4}', core):
+            return True
+        letters = sum(ch.isalpha() for ch in core)
+        ratio = len(digits) / len(core)
+        return bool(letters) and 0.2 <= ratio <= 0.85
+
+    @staticmethod
+    def _suspect_priority(core):
+        """Порядок обработки: сначала шрифт, потом даты, потом остальное."""
+        if '-Пр' in core:
+            return 0
+        if re.search(r'\d{2}[.\-]\d{2}[.\-]\d{2,4}', core):
+            return 1
+        return 2
+
+    def _read_token(self, gray, item, pad, lang, config):
+        limit_h, limit_w = gray.shape[:2]
+        y1 = max(0, item['y'] - pad)
+        y2 = min(limit_h, item['y'] + item['h'] + pad)
+        x1 = max(0, item['x'] - pad)
+        x2 = min(limit_w, item['x'] + item['w'] + pad)
+        roi = gray[y1:y2, x1:x2]
+        if roi.size == 0:
+            return ''
+        try:
+            return pytesseract.image_to_string(
+                roi, lang=lang, config=config).strip()
+        except Exception:
+            return ''
+
+    def _vote_token(self, gray, item):
+        """Шесть чтений токена; возвращает уверенный вариант или пустую строку."""
+        # Четыре чтения (два отступа × две модели) при пороге 3 из 4 дают
+        # тот же результат, что шесть, но заметно быстрее на больших листах.
+        variants = []
+        for pad in (10, 12):
+            rus = self._read_token(gray, item, pad, self.lang, '--psm 8')
+            if rus:
+                variants.append(('rus', rus))
+            eng = self._read_token(
+                gray, item, pad, 'eng',
+                '--psm 8 -c tessedit_char_whitelist=0123456789.,-')
+            if eng:
+                variants.append(('eng', eng))
+        if not variants:
+            return ''
+        votes = Counter(self._digits_of(text) for _lang, text in variants
+                        if self._digits_of(text))
+        if not votes:
+            return ''
+        ranked = votes.most_common(2)
+        best_skeleton, best_votes = ranked[0]
+        second_votes = ranked[1][1] if len(ranked) > 1 else 0
+        if best_votes < self._SUSPECT_MIN_VOTES or best_votes <= second_votes:
+            return ''
+        same = [text for lang, text in variants
+                if lang == 'rus' and self._digits_of(text) == best_skeleton]
+        if not same:
+            same = [text for _lang, text in variants
+                    if self._digits_of(text) == best_skeleton]
+        same = [text for text in same if self._junk_count(text) == 0]
+        if not same:
+            return ''
+        return min(same, key=len)
+
+    def _page_words(self, image):
+        """Один проход image_to_data по странице для всех точечных правок."""
+        if image is None or not isinstance(image, np.ndarray) or image.ndim < 2:
+            return None, None
+        try:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            data = pytesseract.image_to_data(
+                gray, lang=self.lang, output_type=Output.DICT, config='--psm 6')
+        except Exception:
+            return None, None
+        return gray, data
+
+    def _page_token_fixes(self, gray, data):
+        """Исправления подозрительных токенов по всей странице.
+
+        Возвращает {прочитанный_токен: исправленный}. Обрабатывается не более
+        `_SUSPECT_MAX_TOKENS` слов, чтобы не росло время обработки.
+        """
+        if gray is None or data is None:
+            return {}
+        suspects = []
+        for index in range(len(data['text'])):
+            word = data['text'][index].strip()
+            core = word.strip('.,;:()')
+            if not self._is_suspect_token(core):
+                continue
+            w, h = data['width'][index], data['height'][index]
+            if w < 12 or h < 12:
+                continue
+            suspects.append({
+                'text': word,
+                'x': data['left'][index],
+                'y': data['top'][index],
+                'w': w,
+                'h': h,
+            })
+        suspects.sort(key=lambda item: self._suspect_priority(
+            item['text'].strip('.,;:()')))
+        fixes = {}
+        for item in suspects[:self._SUSPECT_MAX_TOKENS]:
+            core = item['text'].strip('.,;:()')
+            candidate = self._vote_token(gray, item)
+            candidate = candidate.strip('.,;:()')
+            if candidate and candidate != core:
+                fixes[core] = candidate
+        return fixes
+
+    def _apply_token_fixes(self, text, fixes):
+        """Подставляет исправленные токены (точно или по буквенному скелету)."""
+        if not text or not fixes:
+            return text
+        for wrong, right in fixes.items():
+            if wrong in text:
+                text = text.replace(wrong, right)
+                continue
+            skeleton = self._letters_of(wrong)
+            if not skeleton:
+                continue
+            # Слово может стоять внутри составного токена («…2006/Ст5пс1-3ГП»),
+            # поэтому делим не только по пробелам, но и по слэшу.
+            for found in re.split(r'[\s/]+', text):
+                core = found.strip('.,;:()')
+                if core == wrong or self._junk_count(core) > 0:
+                    continue
+                if abs(len(core) - len(wrong)) > 2:
+                    continue
+                ratio = difflib.SequenceMatcher(
+                    None, skeleton, self._letters_of(core)).ratio()
+                if ratio >= 0.75:
+                    text = text.replace(core, right, 1)
+                    break
+        return text
+
+    def _page_number_fixes(self, image, gray=None, data=None):
         """Исправления номеров стандартов по всей странице.
 
         Строка материала в блоке часто склеена, поэтому `image_to_data` по
@@ -1506,14 +1662,10 @@ class OCRProcessor:
         при согласии двух голосов (rus_gost и eng) против общего прохода.
         Возвращает {прочитанный_номер: исправленный_номер}.
         """
-        if image is None or not isinstance(image, np.ndarray) or image.ndim < 2:
-            return {}
-        try:
-            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-            data = pytesseract.image_to_data(
-                gray, lang=self.lang, output_type=Output.DICT, config='--psm 6')
-        except Exception:
-            return {}
+        if gray is None or data is None:
+            gray, data = self._page_words(image)
+            if gray is None or data is None:
+                return {}
         limit_h, limit_w = gray.shape[:2]
         fixes = {}
         checked = 0
@@ -1944,9 +2096,12 @@ class OCRProcessor:
                     print(f"  [sort] bbox={b['bbox']}")
             # Номера стандартов ищем по всей странице: в блоке строка
             # материала часто склеена и номер в словах не выделяется.
-            number_fixes = self._page_number_fixes(image)
-            if self.debug and number_fixes:
-                print(f"  [numbers] исправления: {number_fixes}")
+            page_gray, page_data = self._page_words(image)
+            number_fixes = self._page_number_fixes(image, page_gray, page_data)
+            token_fixes = self._page_token_fixes(page_gray, page_data)
+            if self.debug and (number_fixes or token_fixes):
+                print(f"  [numbers] {number_fixes}")
+                print(f"  [tokens] {token_fixes}")
 
             # === ДОБАВЛЕНО 5a: распознаём блоки и чистим строки ===
             block_results = []
@@ -1972,6 +2127,7 @@ class OCRProcessor:
                 # «по III категории»), см. normalize_roman_numerals.
                 cleaned = normalize_roman_numerals(cleaned)
                 cleaned = self._apply_number_fixes(cleaned, number_fixes)
+                cleaned = self._apply_token_fixes(cleaned, token_fixes)
                 # Цифры 3/5/2 модель путает стабильно (30893→30894,
                 # Ra 6,3→Ra 6,5, класс «тК»→«ткК»): чиним по списку
                 # валидных стандартов, шаблону класса и ряду Ra.

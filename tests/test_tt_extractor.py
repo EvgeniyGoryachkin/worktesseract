@@ -406,6 +406,39 @@ class NumberRefineTests(unittest.TestCase):
         self.assertFalse(self.engine._is_subsequence("555", "355"))
 
 
+class SuspectTokenTests(unittest.TestCase):
+    """Голосование по одиночным чтениям для ошибок 3↔4/5.
+
+    Голосование дорогое (6 чтений на токен), поэтому обрабатываются только
+    подозрительные токены: смешанные буквы/цифры, даты и «-Пр». Размеры,
+    идентификаторы и номера стандартов сюда не попадают.
+    """
+
+    def setUp(self):
+        self.engine = OCRProcessor(lang="rus_gost", production_mode=False)
+
+    def test_suspect_tokens_are_selected(self):
+        for token in ("Ст5пс1-ЗГП", "5...5-Пр5", "26.0З.2024", "К/856-12014"):
+            self.assertTrue(self.engine._is_suspect_token(token), token)
+
+    def test_plain_numbers_are_not_suspect(self):
+        for token in ("6,3", "1050-205", "19905-2015", "45-50", "48", "85816720"):
+            self.assertFalse(self.engine._is_suspect_token(token), token)
+
+    def test_apply_token_fixes_exact_and_substring(self):
+        text = ("1 Материал: Круг В1-1-НД-70 ГОСТ 2590-2006/Ст5пс1-3ГП ГОСТ 535-2005\n"
+                "7 Маркировать шрифтом 4...5-Пр5 ГОСТ 26.020-80.")
+        fixes = {"Ст5пс1-ЗГП": "Ст3пс1-3ГП", "5...5-Пр5": "3...5-Пр3"}
+        fixed = self.engine._apply_token_fixes(text, fixes)
+        self.assertIn("2006/Ст3пс1-3ГП", fixed)
+        self.assertIn("шрифтом 3...5-Пр3", fixed)
+
+    def test_apply_token_fixes_keeps_absent(self):
+        text = "7 Маркировать шрифтом 4...5-Пр5 ГОСТ 26.020-80."
+        self.assertEqual(
+            self.engine._apply_token_fixes(text, {}), text)
+
+
 class TechnicalTextTests(unittest.TestCase):
     """Цифры 3/5/2 и класс допусков: то, что OCR стабильно портит.
 
