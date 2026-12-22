@@ -208,7 +208,16 @@ class APIClient:
 
             raw_stripped = (raw_text or "").strip()
             if not raw_stripped:
-                logger.info("Текст пуст, отправка не требуется")
+                # Технические требования не найдены (нет текстового слоя, скан
+                # или отключённый тип файла). Текста нет, но объект всё равно
+                # нужно помечать просмотренным: иначе он навсегда остаётся в
+                # очереди API (first_attribute_id = false) и блокирует выгрузку.
+                logger.info("ТТ не найдены (текст пуст) — помечаю объект просмотренным")
+                try:
+                    self.send_content(send_url_template, obj_id, [""])
+                except Exception as e:
+                    logger.error(f"Ошибка отметки для {obj_id}: {e}")
+                del pdf_bytes, raw_text
                 continue
 
             # API принимает один мега-блок (массив из одного элемента).
