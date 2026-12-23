@@ -533,10 +533,28 @@ def render_dashboard_page(stats: dict[str, Any], corpus: dict | None = None,
     )
 
 
+NO_REQUIREMENTS_MESSAGE = (
+    "Технические требования не найдены. "
+    "На чертеже нет текстового слоя с ТТ или требования отсутствуют. "
+    "Чертёж всё равно будет помечен как просмотренный."
+)
+
+
+def build_result_text_html(text: str) -> str:
+    """Текст ТТ или сообщение об их отсутствии (на месте вывода ТТ)."""
+    if text and text.strip():
+        return f"<pre>{escape(text)}</pre>"
+    return (
+        '<div class="empty-result">'
+        f'<strong>{escape(NO_REQUIREMENTS_MESSAGE)}</strong>'
+        '</div>'
+    )
+
+
 def render_test_page(result: dict | None = None, error_message: str | None = None) -> HTMLResponse:
     result_html = ""
     if result is not None:
-        text = str(result.get("text") or "Нет текста")
+        text = str(result.get("text") or "")
         blocks = result.get("blocks") or []
         preview_html = build_requirement_preview_html(
             preview_data_url=result.get("preview_data_url"),
@@ -546,8 +564,8 @@ def render_test_page(result: dict | None = None, error_message: str | None = Non
         )
         result_html = f"""
             <div class="card">
-                <h3>Результат обработки</h3>
-                <pre>{escape(text)}</pre>
+                <h3>Технические требования</h3>
+                {build_result_text_html(text)}
                 <p>Блоки: {len(blocks)}</p>
                 {preview_html}
             </div>
@@ -570,6 +588,7 @@ def render_test_page(result: dict | None = None, error_message: str | None = Non
                 input[type=file] {{ padding: 10px; margin-top: 12px; }}
                 button {{ padding: 10px 20px; background: #0f172a; color: white; border: none; border-radius: 10px; cursor: pointer; margin-top: 12px; }}
                 pre {{ white-space: pre-wrap; background: #f8fafc; border-radius: 10px; border: 1px solid #e2e8f0; padding: 16px; overflow: auto; }}
+                .empty-result {{ background: #fff7ed; border: 1px solid #fdba74; border-radius: 10px; padding: 16px; color: #9a3412; }}
                 .preview-card {{ position: relative; }}
                 .preview-header {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }}
                 .thumbnail-shell {{ position: relative; display: inline-block; max-width: 100%; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; background: #f8fafc; }}

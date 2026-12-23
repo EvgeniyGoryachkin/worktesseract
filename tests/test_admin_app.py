@@ -5,7 +5,10 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from admin_app import build_requirement_preview_html, get_admin_credentials, get_unique_token_stats, process_uploaded_pdf, render_pdf_preview, render_test_page
+from admin_app import (build_requirement_preview_html, build_result_text_html,
+                       get_admin_credentials, get_unique_token_stats,
+                       process_uploaded_pdf, render_pdf_preview, render_test_page,
+                       NO_REQUIREMENTS_MESSAGE)
 
 
 class AdminAppTests(unittest.TestCase):
@@ -51,6 +54,27 @@ class AdminAppTests(unittest.TestCase):
         self.assertIn("thumbnail-preview", body)
         self.assertIn("fullscreen-preview", body)
         self.assertIn("requirement-box", body)
+
+    def test_render_test_page_shows_message_when_no_requirements(self):
+        """Если ТТ не найдены — на месте вывода ТТ показываем сообщение."""
+        result = {"text": "", "blocks": []}
+        html = render_test_page(result=result)
+        body = html.body.decode() if hasattr(html.body, "decode") else str(html.body)
+        self.assertIn("Технические требования не найдены", body)
+        self.assertIn("empty-result", body)
+        self.assertNotIn("Нет текста", body)
+
+    def test_build_result_text_html_keeps_requirements(self):
+        html = build_result_text_html("1 Размеры для справок.")
+        self.assertIn("<pre>1 Размеры для справок.</pre>", html)
+        self.assertNotIn("не найдены", html)
+
+    def test_build_result_text_html_for_blank_text(self):
+        for value in ("", "   \n", None):
+            html = build_result_text_html(value)
+            self.assertIn("не найдены", html)
+            self.assertIn("просмотренный", html)
+            self.assertTrue(NO_REQUIREMENTS_MESSAGE.startswith("Технические требования не найдены"))
 
     def test_build_requirement_preview_uses_pdf_render_data(self):
         preview = build_requirement_preview_html(
