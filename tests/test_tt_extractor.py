@@ -363,6 +363,23 @@ class NumberRefineTests(unittest.TestCase):
         self.assertTrue(self.engine._accept_refined(
             "30893.1-2002-т.", "3089312002", "3089512002"))
 
+    def test_rejects_known_to_known_standard_swap(self):
+        # «29-02-889-93» и «-94» оба есть в справочнике: одну валидную
+        # ссылку нельзя переписывать в другую по одному чтению psm 8.
+        self.assertFalse(self.engine._accept_refined(
+            "29-02-889-94", "290288994", "290288993", "29-02-889-93"))
+        # а если исходный токен в справочнике не значится — замена допустима
+        self.assertTrue(self.engine._accept_refined(
+            "30893.1-2002-т.", "3089312002", "3089512002", "30895.1-2002-т."))
+
+    def test_known_code_checks_multi_group_numbers_whole(self):
+        # «29-02-889-93» нельзя считать известным только по первой паре
+        # «29-02», иначе известным становится любой номер с тем же началом.
+        self.assertTrue(self.engine._is_known_code("29-02-889-93"))
+        self.assertTrue(self.engine._is_known_code("29-02-889-94"))
+        self.assertFalse(self.engine._is_known_code("29-02-889-95"))
+        self.assertTrue(self.engine._is_known_code("2246-70"))
+
     def test_standard_number_regex_marks_only_numbers(self):
         """Уточнять по двум голосам можно только номера стандартов.
 
@@ -431,7 +448,10 @@ class TokenVoteHelpersTests(unittest.TestCase):
     def test_code_dot_restored_before_dictionary(self):
         self.assertEqual(ft.normalize_code_dot("ОСТ 5Р,9634-2015:"),
                          "ОСТ 5Р.9634-2015:")
+        # 9633 — реальный стандарт (есть в справочнике), меняется только точка
         self.assertEqual(ft.normalize_technical_text("18 ОСТ 5Р,9633-2015:"),
+                         "18 ОСТ 5Р.9633-2015:")
+        self.assertEqual(ft.normalize_technical_text("18 ОСТ 5Р,9654-2015:"),
                          "18 ОСТ 5Р.9634-2015:")
 
 
@@ -528,14 +548,14 @@ class TechnicalTextTests(unittest.TestCase):
             if fixed != line:
                 changed.append((line, fixed))
         expected = [
+            ("Сварку выполнить по требованиям ОСТ 5Р.9653-2015.",
+             "Сварку выполнить по требованиям ОСТ 5Р.9633-2015."),
             ("Контроль качества сварных соединений выполнить по ОСТ 5Р.9654-2015.",
              "Контроль качества сварных соединений выполнить по ОСТ 5Р.9634-2015."),
             ("Нормы оценки качества по ОСТ 5Р.9654-2015.",
              "Нормы оценки качества по ОСТ 5Р.9634-2015."),
             ("1 Общие допуски по ГОСТ 30894.2-2002-ткК.",
              "1 Общие допуски по ГОСТ 30893.2-2002-тК."),
-            ("требований разделов 2-4, 6-13, 15, 18 ОСТ 5Р.9633-2015:",
-             "требований разделов 2-4, 6-13, 15, 18 ОСТ 5Р.9634-2015:"),
             ("5 Общие допуски по ГОСТ 30894.1-2002-т.",
              "5 Общие допуски по ГОСТ 30893.1-2002-т."),
             ("4 Общие допуски по ГОСТ 30893.2-2002-ткК.",

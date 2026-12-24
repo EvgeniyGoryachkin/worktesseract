@@ -229,6 +229,12 @@ _STANDARD_CODE_RE = re.compile(
     r'(?P<prefix>\b(?:ГОСТ|ОСТ|ТУ)\s+)'
     r'(?P<num>(?:[А-ЯA-Z]{1,3})?\d[\d.А-ЯA-Z]{1,9})-(?P<year>\d{2,4})')
 # «…-2002-ткК» / «…-2002 - mкK»: модель вставляет лишнюю «к» перед классом.
+# Полный номер целиком, в том числе многогрупповой: «29-02-889-93»,
+# «2211-022-00203312-2001». _STANDARD_CODE_RE выделяет из такого только
+# первую пару («29-02»), поэтому «известным» становился любой номер с
+# тем же началом.
+_FULL_CODE_RE = re.compile(
+    r'(?:[А-ЯA-Z]{1,3})?\d[\d.А-ЯA-Z]{0,9}(?:-\d{1,5}){0,2}-\d{2,4}')
 _TOLERANCE_CLASS_RE = re.compile(
     r'(?P<head>\b(?:ГОСТ|ОСТ|ТУ)\s+\d[\d.]{2,9}-\d{2,4}\s*-?\s*)'
     r'(?P<base>[тmмcсT])[кk](?P<grade>[КKHНLЛ])')
@@ -254,7 +260,7 @@ def _seed_codes():
     base_dir = os.path.dirname(os.path.abspath(__file__))
 
     def read(path):
-        found = set()
+        found, full = set(), set()
         try:
             with open(path, encoding='utf-8', errors='replace') as fh:
                 for line in fh:
@@ -264,17 +270,21 @@ def _seed_codes():
                     match = _STANDARD_CODE_RE.search(line)
                     if match:
                         found.add((match.group('num'), match.group('year')))
+                    whole = _FULL_CODE_RE.search(line)
+                    if whole:
+                        full.add(whole.group(0))
         except OSError:
             pass
-        return found
+        return found, full
 
-    candidates = read(os.path.join(base_dir, 'codes_seed.txt'))
-    confirmed = read(os.path.join(base_dir, 'codes_confirmed.txt'))
+    candidates, full = read(os.path.join(base_dir, 'codes_seed.txt'))
+    confirmed, full_confirmed = read(os.path.join(base_dir, 'codes_confirmed.txt'))
     # Подтверждённые корпусом номера защищаем от «исправлений»: иначе
     # ГОСТ 7350-77 превращался бы в 7550-77 (оба есть в справочнике).
     _CODES_CACHE['codes'] = {
         'candidates': candidates,
         'protected': candidates | confirmed,
+        'full': full | full_confirmed,
     }
     return _CODES_CACHE['codes']
 
@@ -1417,7 +1427,8 @@ class OCRProcessor:
     # те же цифры читаются верно, но не всегда: на настоящем «5...5-Пр5»
     # psm 8 даёт «3...5-Пр3». Поэтому заменяем токен только тогда, когда
     # psm 6 (общий проход) и psm 8 (одиночное слово) согласны по цифрам.
-    _REFINE_MAX_HEIGHT = 1200    # блоки требований (не штамп/лист целиком)
+    _REFINE_MAX_HEIGHT = 3400    # блоки требований (не штамп/лист целиком)
+    _REFINE_DEEP_HEIGHT = 1200    # до этой высоты — полное уточнение
     _REFINE_MAX_TOKENS = 40      # ограничение по времени распознавания
     # Номер стандарта: «19903-2015», «7550-77», «30893.2-2002», «2.105-95»,
     # а также многогрупповые «29-02-889-93» (ТУ).
@@ -1459,18 +1470,32 @@ class OCRProcessor:
     @staticmethod
     def _is_known_code(token):
         """Токен — номер стандарта из эталонного списка."""
-        match = _STANDARD_CODE_RE.search(f'ГОСТ {token}')
+        core = (token or '').strip('.,;:()')
+        if not core:
+            return False
+        table = _seed_codes()
+        if core in table['full']:
+            return True
+        # Многогрупповые ТУ («29-02-889-93») сверяем только целиком: иначе
+        # _STANDARD_CODE_RE выделит «29-02», и известным станет любой номер
+        # с тем же началом.
+        if _FULL_CODE_RE.fullmatch(core) and core.count('-') >= 3:
+            return False
+        match = _STANDARD_CODE_RE.search(f'ГОСТ {core}')
         if not match:
             return False
-        return (match.group('num'), match.group('year')) in _seed_codes()['candidates']
+        return (match.group('num'), match.group('year')) in table['candidates']
 
-    def _accept_refined(self, candidate, candidate_digits, data_digits):
+    def _accept_refined(self, candidate, candidate_digits, data_digits,
+                        data_word='', current=''):
         """Стоит ли заменять токен результатом одиночного перечитывания.
 
         Принимаем только подтверждённые случаи: цифры совпали; data потерял
         одну цифру, подменив её мусором («$-Пр3» → «3-Пр3»); либо исправлена
-        ровно одна цифра и результат — известный номер стандарта.
-        Иначе на настоящем «5...5-Пр5» psm 8 даёт «3...5-Пр3» и портит текст.
+        ровно одна цифра и результат — известный номер стандарта, а исходный
+        токен таким номером не был.
+        Иначе на настоящем «5...5-Пр5» psm 8 даёт «3...5-Пр3» и портит текст,
+        а «29-02-889-93» (в справочнике есть и -93, и -94) — «29-02-889-94».
         """
         if not candidate_digits or not data_digits:
             return False
@@ -1481,7 +1506,9 @@ class OCRProcessor:
             return True
         if (len(candidate_digits) == len(data_digits)
                 and sum(1 for a, b in zip(candidate_digits, data_digits) if a != b) == 1
-                and self._is_known_code(candidate)):
+                and self._is_known_code(candidate)
+                and not self._is_known_code(data_word)
+                and not (current and self._is_known_code(current))):
             return True
         return False
 
@@ -1534,6 +1561,14 @@ class OCRProcessor:
     _SUSPECT_MAX_TOKENS = 8
     _SUSPECT_MIN_VOTES = 3
     _SUSPECT_DIGITS = frozenset('345')
+    # Одиночные чтения для голосования: отступ × модель. Порядок важен —
+    # первый rus и первый eng дают ранний выход, если оба подтвердили токен.
+    _VOTE_READS = (
+        (10, 'rus', '--psm 8'),
+        (10, 'eng', '--psm 8 -c tessedit_char_whitelist=0123456789.,-'),
+        (12, 'rus', '--psm 8'),
+        (12, 'eng', '--psm 8 -c tessedit_char_whitelist=0123456789.,-'),
+    )
 
     def _is_suspect_token(self, core):
         if not core or len(core) > 16:
@@ -1697,42 +1732,35 @@ class OCRProcessor:
             return False
         return True
 
-    @staticmethod
-    def _find_word_box(core, items):
-        """Ищет в data слово, соответствующее токену текста.
+    def _vote_with_context(self, gray, item, data_word, current=''):
+        """Голосование: data-слово плюс четыре одиночных чтения.
 
-        Сначала точное совпадение, затем — тот же буквенный скелет и та же
-        длина цифр с отличием ровно в одну цифру (текст мог быть прочитан
-        иначе: «0,5» против «0,3», «ЭА-595/9» против «ЭА-395/9»).
+        `current` — цифры токена из текста блока. Если цифры подтвердили две
+        разные модели (rus-семейство и eng с цифровым whitelist), остальные
+        чтения ничего не изменят и не выполняются. Одной модели мало: psm 6 и
+        `rus` ошибаются одинаково («0,5» вместо «0,3»), а `eng` даёт верное
+        значение.
         """
-        if core in items:
-            return items[core]
-        digits = OCRProcessor._digits_of(core)
-        letters = OCRProcessor._letters_of(core)
-        for word, boxes in items.items():
-            other_digits = OCRProcessor._digits_of(word)
-            if len(other_digits) != len(digits) or len(word) != len(core):
-                continue
-            if OCRProcessor._letters_of(word) != letters:
-                continue
-            if sum(1 for a, b in zip(digits, other_digits) if a != b) <= 2:
-                return boxes
-        return None
-
-    def _vote_with_context(self, gray, item, data_word):
-        """Голосование: data-слово плюс четыре одиночных чтения."""
         votes = Counter()
-        variants = []
+        agree_models = set()
         if data_word:
-            votes[self._digits_of(data_word)] += 1
-        for pad in (10, 12):
-            for lang, config in ((self.lang, '--psm 8'),
-                                 ('eng', '--psm 8 -c tessedit_char_whitelist=0123456789.,-')):
-                text = self._read_token(gray, item, pad, lang, config)
-                if not text:
-                    continue
-                votes[self._digits_of(text)] += 1
-                variants.append(text)
+            data_digits = self._digits_of(data_word)
+            votes[data_digits] += 1
+            if current and data_digits == current:
+                agree_models.add('rus')      # data идёт на модели self.lang
+        for pad, model, config in self._VOTE_READS:
+            lang = self.lang if model == 'rus' else model
+            text = self._read_token(gray, item, pad, lang, config)
+            if not text:
+                continue
+            digits = self._digits_of(text)
+            if digits:
+                votes[digits] += 1
+            if current and digits == current:
+                agree_models.add('rus' if model == 'rus' else 'eng')
+                # Совпали две разные модели — перечитать больше нечего.
+                if len(agree_models) == 2:
+                    return ''
         if not votes:
             return ''
         ranked = votes.most_common(2)
@@ -1759,65 +1787,6 @@ class OCRProcessor:
             else:
                 out.append(ch)
         return ''.join(out)
-
-    def _apply_token_votes(self, text, gray, data):
-        """Уточняет числовые токены, которые реально попали в текст блока.
-
-        Основной проход (по блокам) путает 3 с 5 сильнее, чем общий проход по
-        странице: «поз. 3» → «поз. 5», «0,3 мм» → «0,5 мм», «ЭА-395/9» →
-        «ЭА-595/9», «КЛАБ.716331.012» → «716551.012». Поэтому слово из data
-        участвует в голосовании наравне с одиночными чтениями.
-        """
-        if not text or gray is None or data is None:
-            return text
-        if not (self._SUSPECT_DIGITS & set(self._digits_of(text))):
-            return text
-        items = {}
-        for index in range(len(data['text'])):
-            word = data['text'][index].strip()
-            core = word.strip('.,;:()')
-            if not core or len(core) > 24:
-                continue
-            width, height = data['width'][index], data['height'][index]
-            if width < 8 or height < 8:
-                continue
-            items.setdefault(core, (data['left'][index], data['top'][index],
-                                    width, height))
-        budget = 12
-        done = set()
-        tokens = []
-        for chunk in re.findall(r'\S+', text):
-            chunk = chunk.strip('.,;:()')
-            if chunk:
-                tokens.append(chunk)
-                # «ЭА-595/9» — единое слово, но «2590-2006/Ст5пс1-3ГП» — два:
-                # части после слэша добавляем как отдельные кандидаты.
-                for part in chunk.split('/'):
-                    part = part.strip('.,;:()')
-                    if part and part != chunk:
-                        tokens.append(part)
-        # Сначала токены с буквами (ЭА-595/9, КЛАБ.716551.012): именно в них
-        # основной проход ошибается чаще, а их немного.
-        ordered = sorted({t for t in tokens if t},
-                         key=lambda t: 0 if any(ch.isalpha() for ch in t) else 1)
-        for core in ordered:
-            if budget <= 0:
-                break
-            if core in done or not self._needs_vote(core):
-                continue
-            box = self._find_word_box(core, items)
-            if box is None:
-                continue
-            done.add(core)
-            budget -= 1
-            x, y, w, h = box
-            item = {'x': x, 'y': y, 'w': w, 'h': h}
-            data_word = next((word for word, b in items.items() if b == box), '')
-            voted = self._vote_with_context(gray, item, data_word)
-            candidate = self._replace_digits(core, voted)
-            if candidate and candidate != core:
-                text = text.replace(core, candidate, 1)
-        return text
 
     def _page_number_fixes(self, image, gray=None, data=None):
         """Исправления номеров стандартов по всей странице.
@@ -1915,8 +1884,12 @@ class OCRProcessor:
         """
         if not text or block_image is None or block_image.size == 0:
             return text
-        if block_image.shape[0] > self._REFINE_MAX_HEIGHT:
+        height = block_image.shape[0]
+        if height > self._REFINE_MAX_HEIGHT:
             return text
+        # Глубокое уточнение (одиночное перечитывание слова) — только для
+        # небольших блоков; на больших остаётся лишь голосование.
+        deep = height <= self._REFINE_DEEP_HEIGHT
         gray = cv2.cvtColor(block_image, cv2.COLOR_BGR2GRAY)
         try:
             data = pytesseract.image_to_data(
@@ -1968,32 +1941,67 @@ class OCRProcessor:
                 if position == 0 and re.fullmatch(r'\d{1,2}[.)*]?', core):
                     new_words.append(word)      # номер пункта не трогаем
                     continue
+                # Однозначные цифры («поз. 5», «швы № 5») _is_numberish не
+                # пропускает, поэтому добавляем _needs_vote: в них есть 3/4/5.
                 if budget <= 0 or not (self._is_numberish(core)
-                                       or self._is_numberish(data_core)):
+                                       or self._is_numberish(data_core)
+                                       or self._needs_vote(core)):
                     new_words.append(word)
                     continue
                 budget -= 1
-                candidate = self._refine_word(
-                    gray, item['x'], item['y'], item['w'], item['h'])
-                if not candidate:
+                digits_core = self._digits_of(core)
+                digits_data = self._digits_of(data_core)
+                # Токены с 3/4/5 голосуются: слово psm 6 плюс четыре
+                # одиночных чтения (rus_gost и eng при двух отступах).
+                vote_ok = (self._needs_vote(core) and '-Пр' not in core
+                           and len(digits_core) == len(digits_data))
+                if vote_ok:
+                    voted = self._vote_with_context(
+                        gray, item, data_core, digits_core)
+                    voted_core = (self._replace_digits(core, voted)
+                                  if voted else '')
+                    if voted_core and voted_core != core:
+                        new_words.append(word.replace(core, voted_core, 1))
+                        continue
+                # Глубокое уточнение (перечитывание слова psm 8) — только для
+                # небольших блоков: на больших оно даёт лишние срабатывания
+                # («ЭА-400/10Т» → «ЭА-4007/10Т», «Н11М5» → «Н1ИМ5»).
+                if not deep or vote_ok or '-Пр' in core:
                     new_words.append(word)
                     continue
-                if self._accept_refined(candidate, self._digits_of(candidate),
-                                        self._digits_of(data_core)):
-                    # psm 6 и psm 8 сошлись по цифрам — доверяем
-                    new_words.append(candidate)
-                    continue
-                fixed = fix_standard_codes(candidate)
-                if fixed != candidate:
-                    # psm 8 дал валидный номер стандарта
-                    new_words.append(fixed)
-                    continue
-                # Последняя попытка для обозначения шрифта: «6-Пр5» → «6-Пр3»
-                # (в корпусе после «Пр» всегда 3), высота не меняется.
-                fixed_word = self._fix_typefont_suffix(word, candidate)
-                if fixed_word != word:
-                    new_words.append(fixed_word)
-                    continue
+                candidate = self._refine_word(
+                    gray, item['x'], item['y'], item['w'], item['h'])
+                if candidate:
+                    if self._accept_refined(
+                            candidate, self._digits_of(candidate),
+                            digits_data, data_core, core):
+                        refined = candidate
+                        # Кандидат мог сохранить путаницу 3/4/5 («-934» →
+                        # «-94», а на кропе читается «-93»): переголосуем.
+                        cand_core = candidate.strip('.,;:()')
+                        cand_digits = self._digits_of(cand_core)
+                        if (self._needs_vote(cand_core)
+                                and len(cand_digits) == len(digits_data)):
+                            second = self._vote_with_context(
+                                gray, item, data_core, cand_digits)
+                            fixed_core = (self._replace_digits(cand_core, second)
+                                          if second else '')
+                            if fixed_core and fixed_core != cand_core:
+                                refined = candidate.replace(
+                                    cand_core, fixed_core, 1)
+                        new_words.append(refined)
+                        continue
+                    fixed = fix_standard_codes(candidate)
+                    if fixed != candidate:
+                        # psm 8 дал валидный номер стандарта
+                        new_words.append(fixed)
+                        continue
+                    # Обозначение шрифта: «6-Пр5» → «6-Пр3» (в корпусе после
+                    # «Пр» всегда 3), высота шрифта не меняется.
+                    fixed_word = self._fix_typefont_suffix(word, candidate)
+                    if fixed_word != word:
+                        new_words.append(fixed_word)
+                        continue
                 new_words.append(word)
             result.append(' '.join(new_words))
         return '\n'.join(result)
@@ -2294,7 +2302,6 @@ class OCRProcessor:
                 cleaned = normalize_roman_numerals(cleaned)
                 cleaned = self._apply_number_fixes(cleaned, number_fixes)
                 cleaned = self._apply_token_fixes(cleaned, token_fixes)
-                cleaned = self._apply_token_votes(cleaned, page_gray, page_data)
                 # Цифры 3/5/2 модель путает стабильно (30893→30894,
                 # Ra 6,3→Ra 6,5, класс «тК»→«ткК»): чиним по списку
                 # валидных стандартов, шаблону класса и ряду Ra.
